@@ -256,31 +256,48 @@ export function splitList(text: string): string[] {
   return text.split(/[\s,|]+/).map((item) => item.trim()).filter(Boolean);
 }
 
-export function globToRegExp(glob: string): RegExp {
-  let source = "";
-  for (let index = 0; index < glob.length; index++) {
-    const character = glob[index];
-    if (character === "*" && glob[index + 1] === "*") {
-      if (glob[index + 2] === "/") {
-        source += "(?:.*/)?";
-        index += 2;
-      } else {
-        source += ".*";
-        index += 1;
-      }
-    } else if (character === "*") {
-      source += "[^/]*";
-    } else if (character === "?") {
-      source += "[^/]";
-    } else {
-      source += character.replace(/[.+^${}()|[\]\\]/g, "\\$&");
-    }
-  }
-  return new RegExp(`^${source}$`);
+// A glob as a matcher of whole paths: "**/" is any number of leading
+// directories, "**" anything, "*" anything within one segment, "?" one
+// character of a segment, and every other character itself. It matches by
+// walking the glob, so no part of it is read as a regular expression.
+export function globMatcher(glob: string): { test(path: string): boolean } {
+  return {
+    test(path: string): boolean {
+      const seen = new Map<number, boolean>();
+      const match = (g: number, p: number): boolean => {
+        const key = g * (path.length + 1) + p;
+        const known = seen.get(key);
+        if (known !== undefined) return known;
+        let result: boolean;
+        if (g === glob.length) {
+          result = p === path.length;
+        } else if (glob.startsWith("**/", g)) {
+          result = match(g + 3, p);
+          for (let at = path.indexOf("/", p); !result && at >= 0; at = path.indexOf("/", at + 1)) result = match(g + 3, at + 1);
+        } else if (glob.startsWith("**", g)) {
+          result = false;
+          for (let at = p; !result && at <= path.length; at++) result = match(g + 2, at);
+        } else if (glob[g] === "*") {
+          result = false;
+          for (let at = p; !result && at <= path.length; at++) {
+            result = match(g + 1, at);
+            if (path[at] === "/") break;
+          }
+        } else if (glob[g] === "?") {
+          result = p < path.length && path[p] !== "/" && match(g + 1, p + 1);
+        } else {
+          result = p < path.length && path[p] === glob[g] && match(g + 1, p + 1);
+        }
+        seen.set(key, result);
+        return result;
+      };
+      return match(0, 0);
+    },
+  };
 }
 
 export function excludedBy(patterns: string[]): (path: string) => boolean {
-  const expressions = patterns.map(globToRegExp);
+  const expressions = patterns.map(globMatcher);
   return (path) => path.startsWith(".github/") || expressions.some((expression) => expression.test(path));
 }
 
@@ -350,7 +367,7 @@ export const SAFE_PATH = /^(?!\/)(?!.*(?:^|\/)\.\.?(?:\/|$))[A-Za-z0-9._/-]+$/;
 // A regenerated file may be written only when its path is safe, lies outside
 // `.git/` and `.github/`, and matches one of the caller's allowed-paths globs.
 export function allowedBy(patterns: string[]): (path: string) => boolean {
-  const expressions = patterns.map(globToRegExp);
+  const expressions = patterns.map(globMatcher);
   return (path) =>
     SAFE_PATH.test(path) && !/^\.git(?:hub)?\//.test(path) && expressions.some((expression) => expression.test(path));
 }
@@ -404,8 +421,10 @@ export function normaliseSeverity(value: unknown): Severity {
   return (SEVERITIES as readonly string[]).includes(text) ? (text as Severity) : "unrated";
 }
 
+// Slack's three control characters as its entities, in one pass.
+const SLACK_ENTITIES: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;" };
 export function escapeSlack(value: string): string {
-  return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  return value.replace(/[&<>]/g, (character) => SLACK_ENTITIES[character]);
 }
 
 export class RateLimited extends Error {
