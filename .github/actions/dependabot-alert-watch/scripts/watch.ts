@@ -787,7 +787,9 @@ export async function runWatch(
     return unattended;
   }
   if (env.DRY_RUN === "true") {
-    dependencies.log(`Dry run; would post:\n${text}`);
+    // This repository's run logs are public and its alerts are not, so a dry
+    // run logs the count instead of the message.
+    dependencies.log(`Dry run; would post a message on ${unattended.length} alert(s) without an open pull request.`);
     return unattended;
   }
   // A caller without the Slack secret still runs the fixer; the report is

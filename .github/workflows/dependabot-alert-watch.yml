@@ -669,10 +669,10 @@ jobs:
           set -euo pipefail
           [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Unexpected base revision."; exit 1; }
 
-      # The commit the fix job read, not the deterministic fixer's result.
+      # The run's own commit, which the fix job also checked out and read,
+      # not the deterministic fixer's result. The next step confirms it.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.fix.outputs.base-sha }}
           persist-credentials: false
 
       - name: Confirm the base revision

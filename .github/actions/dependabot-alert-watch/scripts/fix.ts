@@ -1554,7 +1554,7 @@ function registryDocument(name: string): Promise<PackageDocument | null> {
   if (!doc) {
     doc = (async () => {
       try {
-        const response = await fetch(`https://registry.npmjs.org/${name.replace("/", "%2f")}`, {
+        const response = await fetch(`https://registry.npmjs.org/${name.replaceAll("/", "%2f")}`, {
           headers: { Accept: "application/json" },
           signal: AbortSignal.timeout(60_000),
         });
