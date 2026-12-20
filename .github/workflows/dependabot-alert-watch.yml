@@ -1,28 +1,866 @@
 name: Dependabot alert watch
 
-# Fixes open Dependabot alerts that have no open Dependabot pull request,
-# such as a security update whose job failed, in one pull request where it
-# can, asks a language model for dependency edits where only such an edit
-# resolves an alert, and reports the rest to Slack. See the reusable
-# workflow's header comment for what it fixes and reports.
+# Fixer and Slack notification for a Dependabot alert that has no
+# open Dependabot pull request. Dependabot reports a security update it could
+# not create (a timed-out job, an update blocked by a parent's version range,
+# a resolver error) only on the alert page, and no pull request means neither
+# auto-merge nor the failure notifier ever sees it. This runs on a schedule,
+# lists the repository's open alerts older than `min-age-hours` without an
+# open pull request, fixes what it can in one pull request that auto-merges
+# after a clean Postil review, and posts to the
+# SLACK_CHANNEL_ID channel only what needs a person.
+# An alert with an open Dependabot pull request is left to auto-merge and the
+# failure notifier.
+#
+# The fixer is deterministic and handles npm, pnpm and bun lockfiles; an alert
+# in any other ecosystem is reported, not fixed. Per alert it:
+#   1. updates the package within the declared version ranges;
+#   2. raises a direct dependency's range that excludes the patched version,
+#      only within the same major version;
+#   3. if the lockfile still resolves a vulnerable version, adds an override
+#      scoped to the vulnerable range and pointing at the advisory's first
+#      patched version (`overrides` in pnpm-workspace.yaml for pnpm 10 and
+#      later, `pnpm.overrides` for earlier pnpm, `overrides` in package.json
+#      for npm and bun). A package pnpm installed only as another package's
+#      peer ignores overrides, so it is declared as a direct dependency of the
+#      root project instead.
+# A direct dependency never moves to a new major version; such an alert is
+# reported with the reason. A package version the fix adds to the lockfile
+# that the registry published less than three days earlier, the
+# organisation's minimum package age, holds the fix back until a later run,
+# and the alert is not reported while it waits. The advisory's exact first
+# patched version is the exception in npm and pnpm projects when its npm
+# provenance names the same source repository as the latest earlier attested
+# version: pnpm gets a marked `minimumReleaseAgeExclude` entry, which a later
+# run that fixes an alert removes once the version is three days old. Such a
+# project is only re-locked; its install and tests run in the pull request's
+# CI. Any other project is then installed
+# and its `test` script (or `check`, when it has no `test`) runs; a failure
+# reverts the project and reports its alerts. Auto-merge also waits for
+# Socket's pull request alert check on every deterministic fix.
+#
+# The changes go to one pull request per repository, on the branch
+# `security/dependabot-alert-fix`, opened or updated with an installation
+# token of the org GitHub App `atlas-cloud-agent`, whose API commits GitHub
+# signs. A pull request created with the workflow token triggers no
+# workflows, so CI and review bots would never run on it. The pull request
+# body names each fixed advisory by GHSA id and links its alert; an alert it
+# names counts as attended while it is open.
+#
+# The work is split across jobs so no credential shares a job with the
+# repository's install and test scripts:
+#   gate     lists the alerts with the workflow token on a 1-CPU runner and
+#            ends the run when nothing needs fixing or reporting; a run with
+#            no unattended alert stops here;
+#   fix      lists the alerts again, then changes the working tree, installs
+#            and tests without any token, and uploads the result as an
+#            artifact;
+#   publish  mints the app token and writes the changed files through the
+#            GitHub API; it checks out only this watch's own action and
+#            runs nothing else from the repository;
+#   watch    posts the alerts the fixer could not fix, with the reason, and
+#            a line for each fix pull request that needs a person: a
+#            deterministic one only when it is a draft, conflicts, has an
+#            unresolved review thread or a failed check, has no auto-merge,
+#            stays blocked for 12 hours or stays open for two days; a
+#            model-proposed one always. A run with nothing to say posts
+#            nothing.
+#
+# Model escalation. An alert the deterministic fixer cannot fix for a reason
+# a dependency edit can resolve (an existing override pins the vulnerable
+# version, only a parent package's range excludes the fix, a workspace peer)
+# is escalated to a language model when OPENROUTER_API_KEY is set:
+#   fix            also writes the escalated alerts' context (manifests,
+#                  lockfile package names, `pnpm why` / `bun why`) as the
+#                  artifact dependabot-alert-agent-context;
+#   agent-propose  the only job holding the key, checking out only this
+#                  watch's own actions, with no cache restore: it makes no model call while the branch
+#                  security/dependabot-alert-agent-<key> exists or when an
+#                  Actions cache marker shows a call for the same alert set
+#                  today; otherwise opencode, with every tool disabled, asks
+#                  moonshotai/kimi-k2.6 (then z-ai/glm-4.7 once) for a JSON
+#                  list of dependency edits, which fixed rules validate;
+#   agent-apply    no secrets: applies the edits to the commit fix read,
+#                  regenerates the lockfile, checks that the alerts resolve
+#                  with no regression and that every edit is needed, applies
+#                  the three-day release age check and records each
+#                  lockfile's digest, all before any package script runs;
+#                  then installs and tests;
+#   publish-agent  creates the branch and one pull request for it, once,
+#                  after validating the edits again against the base files
+#                  read through the API and checking each lockfile against
+#                  its recorded digest. It never updates or deletes an
+#                  agent branch.
+# An agent pull request is never merged automatically. Closing it rejects
+# the change; the same alert set is not proposed again while its branch
+# exists, and deleting the branch allows one new attempt. A branch left
+# without a pull request is reported in Slack; a person deletes it.
+#
+# Kill switch: the Actions variable DEPENDABOT_AGENT_FIX set to `off`
+# (case-insensitive) stops every model call. It is read per repository, so
+# a repository variable shadows the organisation one, and no other value
+# has an effect. Rollback order: set the switch to `off`, let in-flight runs
+# finish, then revert this workflow. After a revert, alerts under an open agent pull request count as
+# unattended again; close those pull requests or accept the duplicate
+# reports.
+#
+# Two Actions cache entries keep a frequent schedule
+# cheap and quiet: a fix attempt that fixed nothing is not repeated for the
+# same alerts on the same UTC day, and the Slack
+# message is posted once a day per set of alerts, again only when the set
+# changes. A run that posts nothing records no report, so a fix pull request
+# that stops on its way to merge is reported by a later run the same day. Without the app credentials the fixer is skipped, the job summary
+# says so, and the Slack message lists every unattended alert.
+#
+# Self-contained copy of the org's shared alert watch at v1.4.0
+# (81d9850729e55802d09eb0448d13fe1132d289bd): this repository is public, and
+# GitHub does not let a public repository call a reusable workflow or action
+# that lives in a private one. The workflow and the actions under
+# .github/actions/dependabot-alert-watch and .github/actions/setup-opencode
+# change together with the shared copy.
+#
+# SLACK_BOT_TOKEN is the repository secret and SLACK_CHANNEL_ID the
+# repository variable the failure notifier uses; without the token the
+# report job succeeds and its summary gives the alert count.
+# ATLAS_AGENT_APP_ID and ATLAS_AGENT_PRIVATE_KEY are org Actions secrets for
+# the `atlas-cloud-agent` app, which needs contents and pull requests write on
+# the repository. OPENROUTER_API_KEY is the org Actions secret for the model
+# escalation; without it the escalation is skipped.
 
 on:
   schedule:
     - cron: "17 1,7,13,19 * * *"
   workflow_dispatch:
+    inputs:
+      dry-run:
+        description: Run the fixer without publishing a pull request, and log the Slack message instead of posting it.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
-  watch:
+  gate:
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
     permissions:
       contents: read
       pull-requests: read
       vulnerability-alerts: read
-    uses: RunAtlas-is/.github/.github/workflows/dependabot-alert-watch.yml@dd4e5f5924fc975c83796b8556d77863cd31eeef # v1.2.1
-    secrets:
-      SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
-      ATLAS_AGENT_APP_ID: ${{ secrets.ATLAS_AGENT_APP_ID }}
-      ATLAS_AGENT_PRIVATE_KEY: ${{ secrets.ATLAS_AGENT_PRIVATE_KEY }}
-      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+    outputs:
+      fix: ${{ steps.decide.outputs.fix }}
+      report: ${{ steps.decide.outputs.report }}
+      fix-attempt-key: ${{ steps.decide.outputs.fix-attempt-key }}
+      report-key: ${{ steps.decide.outputs.report-key }}
+      agent: ${{ steps.decide.outputs.agent }}
+      date: ${{ steps.list.outputs.date }}
+    steps:
+      # Only this watch's own action; nothing else from the repository runs here.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/actions/dependabot-alert-watch
+          sparse-checkout-cone-mode: false
+
+      - name: List unattended alerts
+        id: list
+        uses: ./.github/actions/dependabot-alert-watch
+        with:
+          mode: gate
+          min-age-hours: "12"
+
+      - name: Look up an earlier fix attempt
+        id: attempted
+        if: steps.list.outputs.fix-count > 0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/dependabot-alert-watch-marker
+          key: dependabot-alert-fix-${{ steps.list.outputs.date }}-${{ steps.list.outputs.fix-key }}
+          lookup-only: true
+
+      - name: Look up today's report
+        id: reported
+        if: steps.list.outputs.report-count > 0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/dependabot-alert-watch-marker
+          key: dependabot-alert-report-${{ steps.list.outputs.date }}-${{ steps.list.outputs.report-key }}
+          lookup-only: true
+
+      - name: Decide what this run does
+        id: decide
+        env:
+          HAS_APP_CREDENTIALS: >-
+            ${{ secrets.ATLAS_AGENT_APP_ID != ''
+                && secrets.ATLAS_AGENT_PRIVATE_KEY != '' }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          FIX_COUNT: ${{ steps.list.outputs.fix-count }}
+          REPORT_COUNT: ${{ steps.list.outputs.report-count }}
+          ATTEMPTED: ${{ steps.attempted.outputs.cache-hit }}
+          REPORTED: ${{ steps.reported.outputs.cache-hit }}
+          DATE: ${{ steps.list.outputs.date }}
+          FIX_KEY: ${{ steps.list.outputs.fix-key }}
+          REPORT_KEY: ${{ steps.list.outputs.report-key }}
+          HAS_OPENROUTER_KEY: ${{ secrets.OPENROUTER_API_KEY != '' }}
+          AGENT_SWITCH: ${{ vars.DEPENDABOT_AGENT_FIX }}
+          DRY_RUN: ${{ inputs.dry-run == true }}
+        run: |
+          set -euo pipefail
+          fix=false
+          reason=""
+          if [ "$FIX_COUNT" -eq 0 ]; then
+            reason="no npm alert outside the open fix pull request needs a fix"
+          elif [ "$ATTEMPTED" = true ]; then
+            reason="an earlier run today tried these alerts and fixed none"
+          elif [ "$HAS_APP_CREDENTIALS" != true ]; then
+            reason="the ATLAS_AGENT_APP_ID and ATLAS_AGENT_PRIVATE_KEY secrets are not available to this workflow"
+          # A scheduled run is always on the default branch.
+          elif [ "$EVENT_NAME" != schedule ] && [ "$REF_NAME" != "$DEFAULT_BRANCH" ]; then
+            reason="the run is on ${REF_NAME}, not the default branch ${DEFAULT_BRANCH}"
+          else
+            fix=true
+          fi
+          report=false
+          if [ "$REPORT_COUNT" -gt 0 ] && [ "$REPORTED" != true ]; then
+            report=true
+          fi
+          agent=false
+          if [ "$fix" != true ]; then
+            agent_reason="the fixer does not run"
+          elif [ "$HAS_OPENROUTER_KEY" != true ]; then
+            agent_reason="OPENROUTER_API_KEY is not available to this workflow"
+          elif [ "${AGENT_SWITCH,,}" = off ]; then
+            agent_reason="DEPENDABOT_AGENT_FIX is off"
+          elif [ "$DRY_RUN" = true ]; then
+            agent_reason="this is a dry run"
+          else
+            agent=true
+            agent_reason="escalation enabled"
+          fi
+          if [ "$fix" = true ]; then
+            {
+              echo "### Dependabot alert fixer model escalation"
+              echo
+              echo "DEPENDABOT_AGENT_FIX is '${AGENT_SWITCH}'; model escalation: ${agent} (${agent_reason})."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          {
+            echo "fix=${fix}"
+            echo "report=${report}"
+            echo "agent=${agent}"
+            echo "fix-attempt-key=dependabot-alert-fix-${DATE}-${FIX_KEY}"
+            echo "report-key=dependabot-alert-report-${DATE}-${REPORT_KEY}"
+          } >> "$GITHUB_OUTPUT"
+          if [ "$fix" != true ] && [ "$FIX_COUNT" -gt 0 ]; then
+            {
+              echo "### Dependabot alert fixer skipped"
+              echo
+              echo "The fixer did not run because ${reason}."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::notice::Dependabot alert fixer skipped: ${reason}."
+          fi
+          echo "fix=${fix} report=${report} agent=${agent}"
+
+  fix:
+    needs: gate
+    if: needs.gate.outputs.fix == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      pull-requests: read
+      vulnerability-alerts: read
+    outputs:
+      count: ${{ steps.list.outputs.count }}
+      fixed: ${{ steps.fix.outputs.fixed }}
+      base-sha: ${{ steps.base.outputs.sha }}
+      pnpm: ${{ steps.list.outputs.pnpm }}
+      pnpm-package-json: ${{ steps.list.outputs.pnpm-package-json }}
+      pnpm-version: ${{ steps.list.outputs.pnpm-version }}
+      escalate-count: ${{ steps.context.outputs.escalate-count }}
+      escalate-key: ${{ steps.context.outputs.escalate-key }}
+      context-sha256: ${{ steps.context.outputs.context-sha256 }}
+      context-artifact-id: ${{ steps.upload-context.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Record the base revision
+        id: base
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: List unattended alerts
+        id: list
+        uses: ./.github/actions/dependabot-alert-watch
+        with:
+          mode: list
+          min-age-hours: "12"
+          fix-directory: ${{ runner.temp }}/dependabot-alert-fix
+
+      - name: Set up pnpm
+        if: steps.list.outputs.pnpm == 'true'
+        uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+        with:
+          package_json_file: ${{ steps.list.outputs.pnpm-package-json }}
+          version: ${{ steps.list.outputs.pnpm-version }}
+
+      - name: Set up Node.js
+        if: steps.list.outputs.count > 0
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24.22.1"
+          package-manager-cache: false
+
+      - name: Fix unattended alerts
+        id: fix
+        if: steps.list.outputs.count > 0
+        uses: ./.github/actions/dependabot-alert-watch
+        with:
+          mode: fix
+          fix-directory: ${{ runner.temp }}/dependabot-alert-fix
+          # The publish job below waits for Socket and disables stale
+          # auto-merge, which the fast lane relies on.
+          release-age-fast-lane: "true"
+
+      - name: Upload the fix
+        if: steps.list.outputs.count > 0
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dependabot-alert-fix
+          path: ${{ runner.temp }}/dependabot-alert-fix
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Write the escalation context
+        id: context
+        if: needs.gate.outputs.agent == 'true' && steps.fix.outcome == 'success'
+        uses: ./.github/actions/dependabot-alert-watch
+        with:
+          mode: agent-context
+          fix-directory: ${{ runner.temp }}/dependabot-alert-fix
+          agent-directory: ${{ runner.temp }}/dependabot-alert-agent-context
+
+      # Its own artifact, so the job holding the model key downloads nothing
+      # else this job's install scripts could have written.
+      - name: Upload the escalation context
+        id: upload-context
+        if: steps.context.outputs.escalate-count > 0
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dependabot-alert-agent-context
+          path: ${{ runner.temp }}/dependabot-alert-agent-context/context.json
+          retention-days: 1
+          if-no-files-found: error
+
+      # An attempt that fixed nothing is not repeated for the same alerts
+      # today; a failed step is retried on the next run.
+      - name: Write the fix attempt marker
+        if: steps.fix.outcome == 'success' && steps.fix.outputs.fixed == 0 && !inputs.dry-run
+        run: date -u +%FT%TZ > "${RUNNER_TEMP}/dependabot-alert-watch-marker"
+
+      - name: Record the fix attempt
+        if: steps.fix.outcome == 'success' && steps.fix.outputs.fixed == 0 && !inputs.dry-run
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/dependabot-alert-watch-marker
+          key: ${{ needs.gate.outputs.fix-attempt-key }}
+
+  publish:
+    needs: fix
+    if: needs.fix.outputs.fixed > 0 && !inputs.dry-run
+    # Two runs writing the branch at once would race on its head.
+    concurrency:
+      group: dependabot-alert-fix-${{ github.repository }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # The workflow token only checks out this watch's action: the app token
+    # below writes the branch and the pull request.
+    permissions:
+      contents: read
+    outputs:
+      pull-request-url: ${{ steps.publish.outputs.pull-request-url }}
+      auto-merge-note: ${{ steps.auto-merge.outputs.note }}
+    steps:
+      # Only this watch's own action; nothing else from the repository runs here.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/actions/dependabot-alert-watch
+          sparse-checkout-cone-mode: false
+
+      - name: Download the fix
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dependabot-alert-fix
+          path: ${{ runner.temp }}/dependabot-alert-fix
+
+      - name: Mint an app installation token
+        id: app-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          client-id: ${{ secrets.ATLAS_AGENT_APP_ID }}
+          private-key: ${{ secrets.ATLAS_AGENT_PRIVATE_KEY }}
+          permission-checks: read
+          permission-contents: write
+          permission-pull-requests: write
+
+      # Auto-merge enabled for an earlier head is turned off before the
+      # branch moves, so no later failure in this job can leave it armed on a
+      # head the Socket check has not passed. Any error stops the publish.
+      - name: Disable auto-merge before the branch moves
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          urls=$(gh pr list --repo "$REPO" --head security/dependabot-alert-fix --state open \
+            --json url,autoMergeRequest --jq '.[] | select(.autoMergeRequest != null) | .url')
+          for url in $urls; do
+            gh pr merge --disable-auto "$url"
+          done
+
+      - name: Publish the fix pull request
+        id: publish
+        uses: ./.github/actions/dependabot-alert-watch
+        with:
+          mode: publish
+          fix-directory: ${{ runner.temp }}/dependabot-alert-fix
+          github-token: ${{ steps.app-token.outputs.token }}
+
+      # The deterministic fix stays within each dependency's major version, so
+      # it follows the Dependabot patch and minor policy: auto-merge once
+      # Postil has reviewed its head with no open finding and Socket's pull
+      # request alert check has passed on it, then the repository's required
+      # checks and review-thread resolution. The Socket wait holds for every
+      # deterministic fix and reads only GitHub, nothing the fix job wrote.
+      - name: Enable auto-merge after the Postil review and the Socket check
+        id: auto-merge
+        if: steps.publish.outputs.pull-request-url != ''
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          PR_URL: ${{ steps.publish.outputs.pull-request-url }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          head_sha=$(gh pr view "$PR_URL" --json headRefOid --jq .headRefOid)
+          pr_number=$(gh pr view "$PR_URL" --json number --jq .number)
+          # Postil publishes each finding as a review thread; its gate check
+          # concludes neutral whether or not there are findings, so the review
+          # check and the threads are what is read here. The app filter keeps
+          # a check run of the same name from another source from counting.
+          deadline=$((SECONDS + 420))
+          while :; do
+            review=$(gh api "repos/${REPO}/commits/${head_sha}/check-runs?check_name=postil%2Freview&filter=latest" \
+              --jq '[.check_runs[] | select(.app.slug == "postil-dev")] | sort_by(.id) | last
+                    | if . == null then "missing" else .status + ":" + (.conclusion // "") end')
+            case "$review" in
+              completed:success) break ;;
+              completed:*)
+                echo "::notice::postil/review concluded ${review#completed:}; leaving this pull request to a person."
+                echo "note=postil/review concluded ${review#completed:}" >> "$GITHUB_OUTPUT"
+                exit 0
+                ;;
+            esac
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              echo "::warning::postil/review did not complete within 7 minutes (state ${review}); auto-merge is not enabled."
+              echo "note=postil/review did not complete within 7 minutes" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            sleep 15
+          done
+          # shellcheck disable=SC2016 # GraphQL variables, not shell expansions.
+          open_findings=$(gh api graphql -F owner="${REPO%/*}" -F name="${REPO#*/}" -F number="${pr_number}" -f query='
+            query($owner: String!, $name: String!, $number: Int!) {
+              repository(owner: $owner, name: $name) {
+                pullRequest(number: $number) {
+                  reviewThreads(first: 100) {
+                    pageInfo { hasNextPage }
+                    nodes { isResolved comments(first: 1) { nodes { author { login } } } }
+                  }
+                }
+              }
+            }' --jq '.data.repository.pullRequest.reviewThreads
+                     | if .pageInfo.hasNextPage then "truncated"
+                       else [.nodes[] | select(.isResolved | not)
+                             | select(.comments.nodes[0].author.login == "postil-dev")] | length
+                       end')
+          if [ "$open_findings" = truncated ]; then
+            echo "::notice::More than 100 review threads; leaving this pull request to a person."
+            echo "note=more than 100 review threads" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$open_findings" -ne 0 ]; then
+            echo "::notice::Postil has ${open_findings} open finding(s); leaving this pull request to a person."
+            echo "note=Postil has ${open_findings} open finding(s)" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # A Block alert, malware among them under Socket's default policy,
+          # concludes failure. Every fix pull request changes a lockfile, so a
+          # Socket run missing at the deadline also leaves it to a person.
+          while :; do
+            socket=$(gh api "repos/${REPO}/commits/${head_sha}/check-runs?check_name=Socket%20Security%3A%20Pull%20Request%20Alerts&filter=latest" \
+              --jq '[.check_runs[] | select(.app.slug == "socket-security")] | sort_by(.id) | last
+                    | if . == null then "missing"
+                      else .status + ":" + (.conclusion // "") + " " + .html_url + " "
+                           + ((.output.title // "") | gsub("[\\r\\n]"; " ") | .[0:120]) end')
+            case "$socket" in
+              completed:success*) break ;;
+              completed:*)
+                state=${socket%% *}
+                rest=${socket#* }
+                url=${rest%% *}
+                title=${rest#"$url"}
+                # The note names the finding and links it; whether to merge is
+                # for the person who reads the finding.
+                echo "::notice::Socket's pull request alert check concluded ${state#completed:}; leaving this pull request to a person."
+                echo "note=Socket's pull request alert check concluded ${state#completed:}:${title:- no title} ${url}" >> "$GITHUB_OUTPUT"
+                exit 0
+                ;;
+            esac
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              echo "::warning::Socket's pull request alert check did not complete within 7 minutes (state ${socket%% *}); auto-merge is not enabled."
+              echo "note=Socket's pull request alert check did not complete within 7 minutes; re-run Socket on the pull request, then enable auto-merge once it passes" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            sleep 15
+          done
+          # --match-head-commit refuses the merge if the head moved after the
+          # Postil review and the Socket check were read.
+          gh pr merge --auto --squash --match-head-commit "$head_sha" "$PR_URL"
+
+  agent-propose:
+    needs: [gate, fix]
+    if: needs.gate.outputs.agent == 'true' && needs.fix.outputs.escalate-count > 0
+    runs-on: ubuntu-slim
+    timeout-minutes: 15
+    # contents: read checks out this watch's own actions, and nothing else;
+    # pull-requests: read lists the agent branch's pull requests.
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      proposed: ${{ steps.propose.outputs.proposed }}
+      model: ${{ steps.propose.outputs.model }}
+      edits: ${{ steps.propose.outputs.edits }}
+      reason: ${{ steps.lookup.outputs.reason || steps.propose.outputs.reason }}
+      url: ${{ steps.lookup.outputs.url }}
+      rule: ${{ steps.propose.outputs.rule }}
+      repeated: ${{ steps.yesterday.outputs.cache-hit == 'true' }}
+    steps:
+      # Only this watch's own actions; nothing else from the repository runs here.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/actions/dependabot-alert-watch
+            .github/actions/setup-opencode
+          sparse-checkout-cone-mode: false
+
+      - name: Check the alert set key
+        env:
+          AGENT_KEY: ${{ needs.fix.outputs.escalate-key }}
+          CONTEXT_SHA256: ${{ needs.fix.outputs.context-sha256 }}
+          DATE: ${{ needs.gate.outputs.date }}
+        run: |
+          set -euo pipefail
+          [[ "$AGENT_KEY" =~ ^[0-9a-f]{16}$ ]] || { echo "::error::Unexpected alert set key."; exit 1; }
+          [[ "$CONTEXT_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::Unexpected context digest."; exit 1; }
+          [[ "$DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || { echo "::error::Unexpected date."; exit 1; }
+          echo "yesterday=$(date -u -d "$DATE -1 day" +%F)" >> "$GITHUB_ENV"
+
+      # The branch is the stop condition: while it exists, the alert set had
+      # its attempt. A failed read makes no call.
+      - name: Read the model-proposed fix branch
+        id: lookup
+        uses: ./.github/actions/dependabot-alert-watch
+        with:
+          mode: agent-lookup
+          agent-key: ${{ needs.fix.outputs.escalate-key }}
+
+      # At most one call per alert set per day: the marker is saved before
+      # the call and read back, so a failed save never allows a second call.
+      - name: Look up today's model call
+        id: marker
+        if: steps.lookup.outputs.call == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/dependabot-alert-agent-marker
+          key: dependabot-alert-agent-${{ needs.gate.outputs.date }}-${{ needs.fix.outputs.escalate-key }}
+          lookup-only: true
+
+      - name: Write the model call marker
+        if: steps.lookup.outputs.call == 'true' && steps.marker.outputs.cache-hit != 'true'
+        run: date -u +%FT%TZ > "${RUNNER_TEMP}/dependabot-alert-agent-marker"
+
+      - name: Record the model call
+        if: steps.lookup.outputs.call == 'true' && steps.marker.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/dependabot-alert-agent-marker
+          key: dependabot-alert-agent-${{ needs.gate.outputs.date }}-${{ needs.fix.outputs.escalate-key }}
+
+      - name: Read the model call marker back
+        id: readback
+        if: steps.lookup.outputs.call == 'true' && steps.marker.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/dependabot-alert-agent-marker
+          key: dependabot-alert-agent-${{ needs.gate.outputs.date }}-${{ needs.fix.outputs.escalate-key }}
+          lookup-only: true
+
+      - name: Look up yesterday's model call
+        id: yesterday
+        if: steps.readback.outputs.cache-hit == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/dependabot-alert-agent-marker
+          key: dependabot-alert-agent-${{ env.yesterday }}-${{ needs.fix.outputs.escalate-key }}
+          lookup-only: true
+
+      - name: Download the escalation context
+        if: steps.readback.outputs.cache-hit == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.fix.outputs.context-artifact-id }}
+          path: ${{ runner.temp }}/dependabot-alert-agent-context
+
+      # No cache: the job holding the key restores nothing an Actions cache
+      # entry could have written.
+      - name: Set up opencode
+        if: steps.readback.outputs.cache-hit == 'true'
+        uses: ./.github/actions/setup-opencode
+        with:
+          tools: none
+          cache: "false"
+
+      - name: Ask the model for dependency edits
+        id: propose
+        if: steps.readback.outputs.cache-hit == 'true'
+        uses: ./.github/actions/dependabot-alert-watch
+        with:
+          mode: agent-propose
+          context-file: ${{ runner.temp }}/dependabot-alert-agent-context/context.json
+          context-sha256: ${{ needs.fix.outputs.context-sha256 }}
+          openrouter-api-key: ${{ secrets.OPENROUTER_API_KEY }}
+
+  agent-apply:
+    needs: [fix, agent-propose]
+    if: needs.agent-propose.outputs.proposed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      fixed: ${{ steps.apply.outputs.fixed }}
+      reason: ${{ steps.apply.outputs.reason }}
+      rule: ${{ steps.apply.outputs.rule }}
+      lockfile-sha256: ${{ steps.apply.outputs.lockfile-sha256 }}
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - name: Check the base revision
+        env:
+          BASE_SHA: ${{ needs.fix.outputs.base-sha }}
+        run: |
+          set -euo pipefail
+          [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Unexpected base revision."; exit 1; }
+
+      # The commit the fix job read, not the deterministic fixer's result.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.fix.outputs.base-sha }}
+          persist-credentials: false
+
+      - name: Confirm the base revision
+        env:
+          BASE_SHA: ${{ needs.fix.outputs.base-sha }}
+        run: |
+          set -euo pipefail
+          git cat-file -e "${BASE_SHA}^{commit}"
+          [ "$(git rev-parse HEAD)" = "$BASE_SHA" ]
+
+      - name: Set up pnpm
+        if: needs.fix.outputs.pnpm == 'true'
+        uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+        with:
+          package_json_file: ${{ needs.fix.outputs.pnpm-package-json }}
+          version: ${{ needs.fix.outputs.pnpm-version }}
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24.22.1"
+          package-manager-cache: false
+
+      - name: Download the escalation context
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.fix.outputs.context-artifact-id }}
+          path: ${{ runner.temp }}/dependabot-alert-agent-context
+
+      # No token here: this step runs the repository's install and test
+      # scripts.
+      - name: Apply the model-proposed edits
+        id: apply
+        uses: ./.github/actions/dependabot-alert-watch
+        with:
+          mode: agent-apply
+          agent-directory: ${{ runner.temp }}/dependabot-alert-agent-fix
+          context-file: ${{ runner.temp }}/dependabot-alert-agent-context/context.json
+          context-sha256: ${{ needs.fix.outputs.context-sha256 }}
+          edits: ${{ needs.agent-propose.outputs.edits }}
+          model: ${{ needs.agent-propose.outputs.model }}
+
+      - name: Upload the model-proposed fix
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dependabot-alert-agent-fix
+          path: ${{ runner.temp }}/dependabot-alert-agent-fix
+          retention-days: 1
+          if-no-files-found: error
+
+  publish-agent:
+    needs: [fix, agent-propose, agent-apply]
+    if: ${{ !cancelled() && needs.agent-apply.result == 'success' && needs.agent-apply.outputs.fixed > 0 && !inputs.dry-run }}
+    # One publish per alert set at a time; a pending publish of another set
+    # is never cancelled.
+    concurrency:
+      group: dependabot-alert-agent-${{ github.repository }}-${{ needs.fix.outputs.escalate-key }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # The workflow token only checks out this watch's action: the app token
+    # below writes the branch and the pull request.
+    permissions:
+      contents: read
+    outputs:
+      pull-request-url: ${{ steps.publish.outputs.pull-request-url }}
+      orphan-url: ${{ steps.publish.outputs.orphan-url }}
+    steps:
+      # Only this watch's own action; nothing else from the repository runs here.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/actions/dependabot-alert-watch
+          sparse-checkout-cone-mode: false
+
+      - name: Check the alert set key and base revision
+        env:
+          AGENT_KEY: ${{ needs.fix.outputs.escalate-key }}
+          BASE_SHA: ${{ needs.fix.outputs.base-sha }}
+        run: |
+          set -euo pipefail
+          [[ "$AGENT_KEY" =~ ^[0-9a-f]{16}$ ]] || { echo "::error::Unexpected alert set key."; exit 1; }
+          [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Unexpected base revision."; exit 1; }
+
+      - name: Download the model-proposed fix
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.agent-apply.outputs.artifact-id }}
+          path: ${{ runner.temp }}/dependabot-alert-agent-fix
+
+      - name: Download the escalation context
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.fix.outputs.context-artifact-id }}
+          path: ${{ runner.temp }}/dependabot-alert-agent-context
+
+      - name: Mint an app installation token
+        id: app-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          client-id: ${{ secrets.ATLAS_AGENT_APP_ID }}
+          private-key: ${{ secrets.ATLAS_AGENT_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Publish the model-proposed fix pull request
+        id: publish
+        uses: ./.github/actions/dependabot-alert-watch
+        with:
+          mode: publish
+          kind: agent
+          fix-directory: ${{ runner.temp }}/dependabot-alert-agent-fix
+          agent-key: ${{ needs.fix.outputs.escalate-key }}
+          base-sha: ${{ needs.fix.outputs.base-sha }}
+          edits: ${{ needs.agent-propose.outputs.edits }}
+          model: ${{ needs.agent-propose.outputs.model }}
+          context-file: ${{ runner.temp }}/dependabot-alert-agent-context/context.json
+          context-sha256: ${{ needs.fix.outputs.context-sha256 }}
+          lockfile-sha256: ${{ needs.agent-apply.outputs.lockfile-sha256 }}
+          github-token: ${{ steps.app-token.outputs.token }}
+
+  watch:
+    needs: [gate, fix, publish, agent-propose, agent-apply, publish-agent]
+    # Reports even when the fixer or the publish step failed, so an alert is
+    # never left unreported. A model-proposed fix branch without a pull
+    # request is reported even when today's report already went out.
+    if: ${{ !cancelled() && (needs.gate.outputs.report == 'true' || needs.publish-agent.outputs.orphan-url != '' || needs.agent-propose.outputs.reason == 'orphan') }}
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+      vulnerability-alerts: read
+    steps:
+      # Only this watch's own action; nothing else from the repository runs here.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/actions/dependabot-alert-watch
+          sparse-checkout-cone-mode: false
+
+      - name: Download the fix results
+        id: download
+        if: needs.fix.result == 'success' && needs.fix.outputs.count > 0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dependabot-alert-fix
+          path: ${{ runner.temp }}/dependabot-alert-fix
+
+      - name: Download the model-proposed fix results
+        id: download-agent
+        if: needs.agent-apply.result == 'success' && needs.agent-apply.outputs.fixed > 0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.agent-apply.outputs.artifact-id }}
+          path: ${{ runner.temp }}/dependabot-alert-agent-fix
+
+      - name: Report unattended alerts
+        id: report
+        uses: ./.github/actions/dependabot-alert-watch
+        with:
+          min-age-hours: "12"
+          dry-run: ${{ inputs.dry-run == true }}
+          fix-directory: ${{ steps.download.outcome == 'success' && format('{0}/dependabot-alert-fix', runner.temp) || '' }}
+          pull-request-url: ${{ needs.publish.outputs.pull-request-url }}
+          # A failed publish job leaves no note, and the pull request then
+          # reads as having no auto-merge.
+          auto-merge-note: ${{ needs.publish.outputs.auto-merge-note }}
+          agent-directory: ${{ steps.download-agent.outcome == 'success' && format('{0}/dependabot-alert-agent-fix', runner.temp) || '' }}
+          agent-pull-request-url: ${{ needs.publish-agent.outputs.pull-request-url }}
+          agent-reason: ${{ needs.agent-apply.outputs.reason || needs.agent-propose.outputs.reason || (needs.publish-agent.result == 'failure' && 'publish-failed') || '' }}
+          agent-url: ${{ needs.agent-propose.outputs.url }}
+          agent-rule: ${{ needs.agent-apply.outputs.rule || needs.agent-propose.outputs.rule }}
+          agent-repeated: ${{ needs.agent-propose.outputs.repeated == 'true' }}
+          agent-orphan-url: ${{ needs.publish-agent.outputs.orphan-url }}
+          agent-run-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          SLACK_CHANNEL_ID: ${{ vars.SLACK_CHANNEL_ID }}
+
+      - name: Write the report marker
+        if: ${{ !inputs.dry-run && needs.gate.outputs.report == 'true' && steps.report.outputs.posted == 'true' }}
+        run: date -u +%FT%TZ > "${RUNNER_TEMP}/dependabot-alert-watch-marker"
+
+      - name: Record the report
+        if: ${{ !inputs.dry-run && needs.gate.outputs.report == 'true' && steps.report.outputs.posted == 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/dependabot-alert-watch-marker
+          key: ${{ needs.gate.outputs.report-key }}

@@ -1,0 +1,57 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "share": "disabled",
+  "autoupdate": false,
+  "tools": {
+    "*": false,
+    "bash": false,
+    "edit": false,
+    "write": false,
+    "apply_patch": false,
+    "webfetch": false,
+    "websearch": false,
+    "task": false,
+    "todowrite": false,
+    "todoread": false,
+    "lsp": false,
+    "skill": false,
+    "read": false,
+    "glob": false,
+    "grep": false,
+    "list": false,
+    "patch": false,
+    "codesearch": false
+  },
+  "permission": {
+    "*": "deny",
+    "read": "deny",
+    "glob": "deny",
+    "grep": "deny",
+    "bash": "deny",
+    "edit": "deny",
+    "write": "deny",
+    "apply_patch": "deny",
+    "webfetch": "deny",
+    "websearch": "deny",
+    "task": "deny",
+    "todowrite": "deny",
+    "todoread": "deny",
+    "lsp": "deny",
+    "skill": "deny",
+    "list": "deny",
+    "patch": "deny",
+    "codesearch": "deny",
+    "external_directory": "deny",
+    "doom_loop": "deny"
+  },
+  "provider": {
+    "openrouter": {
+      "options": {
+        "apiKey": "{env:OPENROUTER_API_KEY}",
+        "timeout": 300000,
+        "headerTimeout": 60000,
+        "chunkTimeout": 60000
+      }
+    }
+  }
+}

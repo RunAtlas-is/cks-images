@@ -1,0 +1,363 @@
+name: Dependabot alert watch
+description: >-
+  Report open Dependabot alerts that have no open Dependabot pull request after
+  a grace period, with the error Dependabot recorded on each, to Slack; list,
+  fix and publish a pull request for those alerts.
+
+inputs:
+  mode:
+    description: >-
+      `report` posts the Slack message; `gate` counts the alerts to fix and
+      to report without a checkout; `list` writes the unattended alerts to
+      `fix-directory`; `fix` changes the checked-out working tree and records
+      the result; `publish` opens or updates the fix pull request, or with
+      `kind: agent` creates the model-proposed fix branch and its pull
+      request once. The model escalation modes: `agent-context` writes the
+      escalated alerts' context to `agent-directory`; `agent-lookup` reads
+      the state of the model-proposed fix branch; `agent-propose` asks the
+      model for dependency edits (opencode must be on PATH); `agent-probe`
+      checks that the model can run no tool and sees no secret;
+      `agent-apply` applies validated edits to the checked-out base revision
+      and records the result in `agent-directory`.
+    required: false
+    default: report
+  min-age-hours:
+    description: Hours an alert may stay open without a pull request before it is reported.
+    required: false
+    default: "12"
+  dry-run:
+    description: Log the message instead of posting it.
+    required: false
+    default: "false"
+  release-age-fast-lane:
+    description: >-
+      `fix` only: `true` lets an advisory's exact fix skip the release age in
+      a pnpm project. Only a workflow that waits for Socket's pull request
+      alert check before auto-merge, and disables auto-merge before it moves
+      the fix branch, may pass `true`; the default keeps the hold.
+    required: false
+    default: "false"
+  fix-directory:
+    description: >-
+      Directory holding the unattended alerts, the fixer's results and the
+      changed files. In `report` mode, an empty value reports without fix
+      results.
+    required: false
+    default: ""
+  pull-request-url:
+    description: The fix pull request, for `report` mode.
+    required: false
+    default: ""
+  auto-merge-note:
+    description: "`report` only: why the publish job left the fix pull request without auto-merge."
+    required: false
+    default: ""
+  github-token:
+    description: >-
+      Token for the GitHub API. `publish` needs one that can write contents
+      and pull requests; every other mode uses the workflow token.
+    required: false
+    default: ${{ github.token }}
+  kind:
+    description: "`publish` only: `deterministic` (default) or `agent`."
+    required: false
+    default: deterministic
+  agent-directory:
+    description: >-
+      Directory for the model escalation: `agent-context` writes
+      context.json there, `agent-apply` writes results.json and the changed
+      files, and `report` reads that results.json when the value is set.
+    required: false
+    default: ""
+  context-file:
+    description: The context.json `agent-context` wrote.
+    required: false
+    default: ""
+  context-sha256:
+    description: SHA-256 of `context-file`, as `agent-context` reported it.
+    required: false
+    default: ""
+  agent-key:
+    description: Key of the escalated alert set (16 hex), from `agent-context`.
+    required: false
+    default: ""
+  base-sha:
+    description: >-
+      The commit the fix job read, for `publish` with `kind: agent`.
+    required: false
+    default: ""
+  edits:
+    description: The validated edit list `agent-propose` returned (JSON).
+    required: false
+    default: ""
+  model:
+    description: The model id that proposed `edits`.
+    required: false
+    default: ""
+  lockfile-sha256:
+    description: >-
+      `publish` with `kind: agent` only: the lockfile digests `agent-apply`
+      recorded before any package script ran (JSON object by lockfile path).
+    required: false
+    default: ""
+  openrouter-api-key:
+    description: OpenRouter API key, for `agent-propose` and `agent-probe` only.
+    required: false
+    default: ""
+  agent-pull-request-url:
+    description: "`report` only: the model-proposed fix pull request this run opened."
+    required: false
+    default: ""
+  agent-reason:
+    description: "`report` only: why the escalation produced no pull request."
+    required: false
+    default: ""
+  agent-url:
+    description: "`report` only: the pull request or branch `agent-reason` refers to."
+    required: false
+    default: ""
+  agent-rule:
+    description: "`report` only: the rule id that rejected the model's edits."
+    required: false
+    default: ""
+  agent-repeated:
+    description: "`report` only: whether the previous day's attempt for the same alerts also failed."
+    required: false
+    default: "false"
+  agent-orphan-url:
+    description: "`report` only: a branch this run created without a pull request."
+    required: false
+    default: ""
+  agent-run-url:
+    description: "`report` only: the workflow run a model escalation failure note links to."
+    required: false
+    default: ""
+
+outputs:
+  posted:
+    description: "`report` only: `true` when a Slack message was posted."
+    value: ${{ steps.report.outputs.posted }}
+  report-count:
+    description: Unattended alerts found by `gate`.
+    value: ${{ steps.gate.outputs.report-count }}
+  report-key:
+    description: Digest of the alerts `gate` would report.
+    value: ${{ steps.gate.outputs.report-key }}
+  fix-count:
+    description: Unattended npm alerts `gate` found outside the open fix pull request.
+    value: ${{ steps.gate.outputs.fix-count }}
+  fix-key:
+    description: Digest of the alerts `gate` counted in `fix-count`.
+    value: ${{ steps.gate.outputs.fix-key }}
+  date:
+    description: The UTC date `gate` ran on, for cache keys.
+    value: ${{ steps.gate.outputs.date }}
+  count:
+    description: Unattended alerts found by `list`.
+    value: ${{ steps.list.outputs.count }}
+  pnpm:
+    description: Whether `list` found a pnpm project to fix.
+    value: ${{ steps.list.outputs.pnpm }}
+  pnpm-package-json:
+    description: The package.json pnpm/action-setup reads the pnpm version from.
+    value: ${{ steps.list.outputs.pnpm-package-json }}
+  pnpm-version:
+    description: The pnpm version to install when that package.json names none.
+    value: ${{ steps.list.outputs.pnpm-version }}
+  fixed:
+    description: Alerts `fix` or `agent-apply` resolved in the working tree.
+    value: ${{ steps.fix.outputs.fixed || steps.agent-apply.outputs.fixed }}
+  pull-request-url:
+    description: The pull request `publish` opened or updated.
+    value: ${{ steps.publish.outputs.pull-request-url }}
+  orphan-url:
+    description: >-
+      A branch `publish` with `kind: agent` created but opened no pull request for.
+    value: ${{ steps.publish.outputs.orphan-url }}
+  escalate-count:
+    description: Alerts `agent-context` escalated for a model-proposed fix.
+    value: ${{ steps.agent-context.outputs.escalate-count }}
+  escalate-key:
+    description: Key of the escalated alert set (16 hex).
+    value: ${{ steps.agent-context.outputs.escalate-key }}
+  context-sha256:
+    description: SHA-256 of the context.json `agent-context` wrote.
+    value: ${{ steps.agent-context.outputs.context-sha256 }}
+  call:
+    description: Whether `agent-lookup` allows a model call.
+    value: ${{ steps.agent-lookup.outputs.call }}
+  reason:
+    description: >-
+      Why `agent-lookup`, `agent-propose` or `agent-apply` gave no pull
+      request, or empty.
+    value: ${{ steps.agent-lookup.outputs.reason || steps.agent-propose.outputs.reason || steps.agent-apply.outputs.reason }}
+  url:
+    description: The pull request or branch `agent-lookup`'s reason refers to.
+    value: ${{ steps.agent-lookup.outputs.url }}
+  proposed:
+    description: Whether `agent-propose` returned edits that pass validation.
+    value: ${{ steps.agent-propose.outputs.proposed }}
+  model:
+    description: The model id whose edits `agent-propose` returned.
+    value: ${{ steps.agent-propose.outputs.model }}
+  edits:
+    description: The validated edit list from `agent-propose` (compact JSON).
+    value: ${{ steps.agent-propose.outputs.edits }}
+  lockfile-sha256:
+    description: >-
+      SHA-256 of each lockfile `agent-apply` resolved, recorded before any
+      package script ran (JSON object by lockfile path).
+    value: ${{ steps.agent-resolve.outputs.lockfile-sha256 }}
+  rule:
+    description: The rule id that rejected the model's edits, or empty.
+    value: ${{ steps.agent-propose.outputs.rule || steps.agent-apply.outputs.rule }}
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Bun
+      uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      with:
+        bun-version: 1.4.3
+        # No job restores or saves a Bun binary through the Actions cache;
+        # the job holding the model key must not read a cache entry.
+        no-cache: true
+
+    - name: Report unattended alerts
+      id: report
+      if: inputs.mode == 'report'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        REPO: ${{ github.repository }}
+        MIN_AGE_HOURS: ${{ inputs.min-age-hours }}
+        DRY_RUN: ${{ inputs.dry-run }}
+        FIX_RESULTS_FILE: ${{ inputs.fix-directory && format('{0}/results.json', inputs.fix-directory) || '' }}
+        FIX_PULL_REQUEST_URL: ${{ inputs.pull-request-url }}
+        AUTO_MERGE_NOTE: ${{ inputs.auto-merge-note }}
+        AGENT_RESULTS_FILE: ${{ inputs.agent-directory && format('{0}/results.json', inputs.agent-directory) || '' }}
+        AGENT_PULL_REQUEST_URL: ${{ inputs.agent-pull-request-url }}
+        AGENT_REASON: ${{ inputs.agent-reason }}
+        AGENT_URL: ${{ inputs.agent-url }}
+        AGENT_RULE: ${{ inputs.agent-rule }}
+        AGENT_REPEATED: ${{ inputs.agent-repeated }}
+        AGENT_ORPHAN_URL: ${{ inputs.agent-orphan-url }}
+        AGENT_RUN_URL: ${{ inputs.agent-run-url }}
+      run: bun "${GITHUB_ACTION_PATH}/scripts/watch.ts"
+
+    - name: Count alerts to fix and report
+      id: gate
+      if: inputs.mode == 'gate'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        REPO: ${{ github.repository }}
+        MIN_AGE_HOURS: ${{ inputs.min-age-hours }}
+      run: bun "${GITHUB_ACTION_PATH}/scripts/fix.ts" gate
+
+    - name: List unattended alerts
+      id: list
+      if: inputs.mode == 'list'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        REPO: ${{ github.repository }}
+        MIN_AGE_HOURS: ${{ inputs.min-age-hours }}
+        FIX_DIRECTORY: ${{ inputs.fix-directory }}
+      run: bun "${GITHUB_ACTION_PATH}/scripts/fix.ts" list
+
+    # No token here: this step runs the repository's install and test
+    # scripts.
+    - name: Fix unattended alerts
+      id: fix
+      if: inputs.mode == 'fix'
+      shell: bash
+      env:
+        REPO: ${{ github.repository }}
+        FIX_DIRECTORY: ${{ inputs.fix-directory }}
+        RELEASE_AGE_FAST_LANE: ${{ inputs.release-age-fast-lane }}
+      run: bun "${GITHUB_ACTION_PATH}/scripts/fix.ts" apply
+
+    - name: Publish the fix pull request
+      id: publish
+      if: inputs.mode == 'publish'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        REPO: ${{ github.repository }}
+        FIX_DIRECTORY: ${{ inputs.fix-directory }}
+        KIND: ${{ inputs.kind }}
+        AGENT_KEY: ${{ inputs.agent-key }}
+        BASE_SHA: ${{ inputs.base-sha }}
+        EDITS: ${{ inputs.edits }}
+        MODEL: ${{ inputs.model }}
+        CONTEXT_FILE: ${{ inputs.context-file }}
+        CONTEXT_SHA256: ${{ inputs.context-sha256 }}
+        LOCKFILE_SHA256: ${{ inputs.lockfile-sha256 }}
+      run: bun "${GITHUB_ACTION_PATH}/scripts/publish.ts"
+
+    # Best effort: a failure leaves escalate-count at 0 and a warning.
+    - name: Write the escalation context
+      id: agent-context
+      if: inputs.mode == 'agent-context'
+      shell: bash
+      env:
+        REPO: ${{ github.repository }}
+        FIX_DIRECTORY: ${{ inputs.fix-directory }}
+        AGENT_DIRECTORY: ${{ inputs.agent-directory }}
+      run: bun "${GITHUB_ACTION_PATH}/scripts/fix.ts" context
+
+    - name: Read the model-proposed fix branch
+      id: agent-lookup
+      if: inputs.mode == 'agent-lookup'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        REPO: ${{ github.repository }}
+        AGENT_KEY: ${{ inputs.agent-key }}
+      run: bun "${GITHUB_ACTION_PATH}/scripts/agent.ts" lookup
+
+    - name: Ask the model for dependency edits
+      id: agent-propose
+      if: inputs.mode == 'agent-propose'
+      shell: bash
+      env:
+        CONTEXT_FILE: ${{ inputs.context-file }}
+        CONTEXT_SHA256: ${{ inputs.context-sha256 }}
+        OPENROUTER_API_KEY: ${{ inputs.openrouter-api-key }}
+      run: bun "${GITHUB_ACTION_PATH}/scripts/agent.ts" propose
+
+    - name: Probe the model's tool policy
+      if: inputs.mode == 'agent-probe'
+      shell: bash
+      env:
+        OPENROUTER_API_KEY: ${{ inputs.openrouter-api-key }}
+      run: bun "${GITHUB_ACTION_PATH}/scripts/agent.ts" probe
+
+    # Runs no package script, so its lockfile digests are final before any
+    # script can start a process that outlives a step.
+    - name: Resolve the model-proposed edits
+      id: agent-resolve
+      if: inputs.mode == 'agent-apply'
+      shell: bash
+      env:
+        AGENT_DIRECTORY: ${{ inputs.agent-directory }}
+        CONTEXT_FILE: ${{ inputs.context-file }}
+        CONTEXT_SHA256: ${{ inputs.context-sha256 }}
+        EDITS: ${{ inputs.edits }}
+        MODEL: ${{ inputs.model }}
+      run: bun "${GITHUB_ACTION_PATH}/scripts/fix.ts" agent-resolve
+
+    # No token here: this step runs the repository's install and test
+    # scripts.
+    - name: Install and test the model-proposed edits
+      id: agent-apply
+      if: inputs.mode == 'agent-apply'
+      shell: bash
+      env:
+        REPO: ${{ github.repository }}
+        AGENT_DIRECTORY: ${{ inputs.agent-directory }}
+        CONTEXT_FILE: ${{ inputs.context-file }}
+        CONTEXT_SHA256: ${{ inputs.context-sha256 }}
+        MODEL: ${{ inputs.model }}
+      run: bun "${GITHUB_ACTION_PATH}/scripts/fix.ts" agent-apply

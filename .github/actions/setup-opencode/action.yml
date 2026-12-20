@@ -1,0 +1,107 @@
+name: Set up opencode
+description: >-
+  Install a pinned opencode CLI release with checksum verification on every
+  run, cache the release tarball, put the binary on PATH, and write the
+  opencode config used by the org actions. Linux x86_64 runners only.
+
+inputs:
+  opencode-version:
+    description: opencode CLI version to install and cache.
+    required: false
+    default: "1.17.18"
+  opencode-sha256:
+    description: >-
+      SHA-256 of the opencode-linux-x64.tar.gz release artifact for
+      opencode-version. Must be updated together with opencode-version;
+      published per release at
+      https://github.com/sst/opencode/releases.
+    required: false
+    default: "e149d32ee5667c0cd5fb84d0bf8393b312e93782eeb4d74d29bbb0392de7133c"
+  tools:
+    description: >-
+      Tool policy written to the opencode config. "restricted" allows only
+      read/glob/grep and denies everything else (for reviewers that must not
+      mutate anything or reach the network); "none" disables and denies every
+      tool, so the model can only answer with text; "full" leaves opencode's
+      defaults and only configures the provider.
+    required: false
+    default: restricted
+  cache:
+    description: >-
+      Keep the release tarball in the Actions cache. A job that holds a
+      credential sets this to "false": it then restores no cache entry, since
+      an Actions cache archive can write any file the runner user owns.
+    required: false
+    default: "true"
+
+outputs:
+  cache-hit:
+    description: >-
+      Whether the release tarball was restored from the Actions cache;
+      empty when `cache` is "false".
+    value: ${{ steps.cache-opencode.outputs.cache-hit }}
+
+runs:
+  using: composite
+  steps:
+    # The cache holds the release tarball, never an extracted binary, and
+    # every run checks the tarball against the pinned SHA-256 before
+    # extracting it, so a cache entry written by any other workflow cannot
+    # put an unverified binary on PATH.
+    - name: Cache opencode
+      id: cache-opencode
+      if: inputs.cache == 'true'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.opencode/release
+        key: opencode-release-${{ runner.os }}-${{ runner.arch }}-${{ inputs.opencode-version }}-${{ inputs.opencode-sha256 }}
+
+    - name: Install opencode
+      shell: bash
+      env:
+        OPENCODE_VERSION: ${{ inputs.opencode-version }}
+        OPENCODE_SHA256: ${{ inputs.opencode-sha256 }}
+      run: |
+        set -euo pipefail
+        if [ "$(uname -s)/$(uname -m)" != "Linux/x86_64" ]; then
+          echo "::error::setup-opencode only supports Linux x86_64 runners."
+          exit 1
+        fi
+        tarball="$HOME/.opencode/release/opencode-linux-x64.tar.gz"
+        # Fetch the release artifact directly and verify its checksum instead
+        # of piping the hosted installer script to bash, so a compromised
+        # download can never execute.
+        if ! echo "${OPENCODE_SHA256}  ${tarball}" | sha256sum -c --status - 2>/dev/null; then
+          mkdir -p "$(dirname "$tarball")"
+          curl -fsSLo "$tarball" \
+            "https://github.com/sst/opencode/releases/download/v${OPENCODE_VERSION}/opencode-linux-x64.tar.gz"
+          echo "${OPENCODE_SHA256}  ${tarball}" | sha256sum -c -
+        fi
+        rm -rf "$HOME/.opencode/bin"
+        mkdir -p "$HOME/.opencode/bin"
+        tar -xzf "$tarball" -C "$HOME/.opencode/bin"
+        actual="$("$HOME/.opencode/bin/opencode" --version)"
+        if [ "$actual" != "$OPENCODE_VERSION" ]; then
+          echo "::error::Expected opencode $OPENCODE_VERSION but found $actual."
+          exit 1
+        fi
+        echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
+
+    - name: Configure opencode
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        TOOLS: ${{ inputs.tools }}
+      run: |
+        set -euo pipefail
+        # The policies live as committed files under config/ so they can be
+        # reviewed and diffed like any other source, not generated inline.
+        case "$TOOLS" in
+          restricted|none|full) : ;;
+          *)
+            echo "::error::Unknown tools policy '$TOOLS'; use restricted, none or full."
+            exit 1
+            ;;
+        esac
+        mkdir -p "$HOME/.config/opencode"
+        cp "${ACTION_PATH}/config/${TOOLS}.json" "$HOME/.config/opencode/opencode.json"
