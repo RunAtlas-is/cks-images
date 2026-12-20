@@ -1,0 +1,190 @@
+name: Image security watch
+description: >-
+  Find digest-pinned container images whose upstream released a fix for an
+  advisory affecting the pinned version, open one labelled `security` pull
+  request per image and target, and report items that need a person to Slack.
+
+inputs:
+  mode:
+    description: >-
+      `scan` reads the checked-out repository and the registries and writes
+      the plan to `plan-file`; `regenerate` runs `regenerate-command` for each
+      planned entry and writes `regenerated-file`; `publish` opens the planned pull requests with
+      `github-token`; `report` posts to Slack from the plan, the publish
+      result and the repository's open security image pull requests.
+    required: true
+  exclude-paths:
+    description: Comma- or newline-separated globs of paths that hold no live pins.
+    required: false
+    default: ""
+  ignore-images:
+    description: >-
+      Image path segments of procedure-bound images (`rook`, `ceph`). An
+      ignored image with an available fix is reported, never opened.
+    required: false
+    default: ""
+  image-sources:
+    description: >-
+      `image=owner/repo` entries confirming that an image is built by that
+      GitHub project and supplying its source when no GitHub label exists;
+      only a ghcr.io image of the same owner needs none.
+    required: false
+    default: ""
+  regenerate-command:
+    description: >-
+      `regenerate` only: Bash run in the checkout after each planned pull
+      request's pin edits; the files it modifies are written to
+      `regenerated-file` for that pull request.
+    required: false
+    default: ""
+  allowed-paths:
+    description: >-
+      Comma- or newline-separated globs of the paths `regenerate-command` may
+      modify. `regenerate` fails an entry whose command changed any other
+      path, and `publish` refuses an entry with any other file; `.git/` and
+      `.github/` never match.
+    required: false
+    default: ""
+  regenerate:
+    description: "`publish` only: `true` when every entry needs its result from `regenerated-file`."
+    required: false
+    default: "false"
+  regenerated-file:
+    description: Regeneration result JSON written by `regenerate` and read by `publish`.
+    required: false
+    default: ""
+  dry-run:
+    description: "`scan` lists the planned pull requests; `report` logs instead of posting."
+    required: false
+    default: "false"
+  label-cache:
+    description: "`scan` only: JSON file of source labels per digest, read and updated."
+    required: false
+    default: ""
+  plan-file:
+    description: Plan JSON written by `scan` and read by `publish` and `report`.
+    required: false
+    default: ""
+  publish-file:
+    description: Publish result JSON written by `publish` and read by `report`.
+    required: false
+    default: ""
+  state-file:
+    description: "`report` only: JSON state of what was already reported."
+    required: false
+    default: ""
+  github-token:
+    description: >-
+      Token for GitHub API reads, and for `publish` the app token that writes;
+      `regenerate` takes none.
+    required: false
+    default: ""
+  scan-result:
+    description: "`report` only: the scan job's result."
+    required: false
+    default: ""
+  regenerate-result:
+    description: "`report` only: the regenerate job's result."
+    required: false
+    default: ""
+  publish-result:
+    description: "`report` only: the publish job's result."
+    required: false
+    default: ""
+  run-url:
+    description: "`report` only: link to this run."
+    required: false
+    default: ""
+  slack-channel-id:
+    description: "`report` only: Slack channel id the report posts to."
+    required: false
+    default: ""
+
+outputs:
+  entries:
+    description: "`scan` only: number of planned pull requests."
+    value: ${{ steps.scan.outputs.entries }}
+  labels-changed:
+    description: "`scan` only: `true` when the label cache gained entries."
+    value: ${{ steps.scan.outputs.labels-changed }}
+  posted:
+    description: "`report` only: `true` when a Slack message was posted."
+    value: ${{ steps.report.outputs.posted }}
+  save:
+    description: "`report` only: `true` when the report state should be saved."
+    value: ${{ steps.report.outputs.save }}
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Bun
+      uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      with:
+        bun-version: 1.4.3
+        no-cache: true
+
+    - name: Scan pinned images
+      id: scan
+      if: inputs.mode == 'scan'
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      env:
+        SCAN_ROOT: ${{ github.workspace }}
+        GH_TOKEN: ${{ inputs.github-token }}
+        REPO: ${{ github.repository }}
+        EXCLUDE_PATHS: ${{ inputs.exclude-paths }}
+        IGNORE_IMAGES: ${{ inputs.ignore-images }}
+        IMAGE_SOURCES: ${{ inputs.image-sources }}
+        DRY_RUN: ${{ inputs.dry-run }}
+        LABEL_CACHE: ${{ inputs.label-cache }}
+        PLAN_FILE: ${{ inputs.plan-file }}
+      run: bun "${GITHUB_ACTION_PATH}/scripts/scan.ts"
+
+    - name: Regenerate the planned files
+      if: inputs.mode == 'regenerate'
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      env:
+        MODE: regenerate
+        SCAN_ROOT: ${{ github.workspace }}
+        PLAN_FILE: ${{ inputs.plan-file }}
+        REGENERATE_COMMAND: ${{ inputs.regenerate-command }}
+        ALLOWED_PATHS: ${{ inputs.allowed-paths }}
+        REGENERATED_FILE: ${{ inputs.regenerated-file }}
+      run: bun "${GITHUB_ACTION_PATH}/scripts/scan.ts"
+
+    - name: Publish planned pull requests
+      id: publish
+      if: inputs.mode == 'publish'
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      env:
+        RUN_REF: ${{ github.ref }}
+        GH_TOKEN: ${{ inputs.github-token }}
+        REPO: ${{ github.repository }}
+        EXCLUDE_PATHS: ${{ inputs.exclude-paths }}
+        ALLOWED_PATHS: ${{ inputs.allowed-paths }}
+        REGENERATE: ${{ inputs.regenerate }}
+        REGENERATED_FILE: ${{ inputs.regenerated-file }}
+        PLAN_FILE: ${{ inputs.plan-file }}
+        PUBLISH_FILE: ${{ inputs.publish-file }}
+      run: bun "${GITHUB_ACTION_PATH}/scripts/publish.ts"
+
+    - name: Report
+      id: report
+      if: inputs.mode == 'report'
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        REPO: ${{ github.repository }}
+        DRY_RUN: ${{ inputs.dry-run }}
+        PLAN_FILE: ${{ inputs.plan-file }}
+        PUBLISH_FILE: ${{ inputs.publish-file }}
+        STATE_FILE: ${{ inputs.state-file }}
+        SCAN_RESULT: ${{ inputs.scan-result }}
+        REGENERATE_RESULT: ${{ inputs.regenerate-result }}
+        PUBLISH_RESULT: ${{ inputs.publish-result }}
+        RUN_URL: ${{ inputs.run-url }}
+        SLACK_CHANNEL_ID: ${{ inputs.slack-channel-id }}
+      run: bun "${GITHUB_ACTION_PATH}/scripts/report.ts"

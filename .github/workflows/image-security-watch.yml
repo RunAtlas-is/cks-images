@@ -1,0 +1,254 @@
+name: Image security watch
+
+# Security fast lane for container images. GitHub's advisory database has no
+# container ecosystem and Dependabot has no security updates for docker,
+# compose or helm, so an image fix arrives only with the weekly, grouped
+# version update. This scans the repository's digest-pinned images
+# (`name:vX.Y.Z@sha256:...`, or a YAML `tag: vX.Y.Z@sha256:...` beside
+# `repository:`), reads each image's `org.opencontainers.image.source`
+# project, and when a release of that project in the same major line cites a
+# GitHub advisory whose range holds the pinned version and whose fix the
+# release carries, opens one pull request per image and target version that
+# moves the pins to the target tag and digest. The pull request carries the
+# `security` label, links each advisory and states the highest severity in
+# its title. It is never merged automatically and never has auto-merge
+# enabled: it goes through the repository's normal review, required checks
+# and apply path.
+#
+# State is the pull request record per branch,
+# `security/image-<image>-<target>-<pin hash>`, authored by the
+# `atlas-cloud-agent` app. Closing the pull request rejects that pin set; a
+# rejected or reverted fix whose pins are still affected is reported. An
+# open pull request is never updated: pins added later are reported until it
+# merges or closes.
+#
+# The image-to-project link is confirmed, not taken from the label alone: a
+# ghcr.io image of the project's owner. Anything the watch cannot decide
+# (unreadable pin, no source label, unconfirmed source, major-only fix,
+# missing fix tag, procedure-bound image) is posted to the SLACK_CHANNEL_ID
+# channel once per change of that set; an unmergeable pull request, an image
+# left unexamined in two runs and a failed run once a UTC day. Without
+# SLACK_BOT_TOKEN the report is skipped with a notice. Without the app
+# secrets nothing is published.
+#
+# Self-contained copy of the org's shared image watch at v1.4.0
+# (81d9850729e55802d09eb0448d13fe1132d289bd), without its regenerate job,
+# which this repository does not use: this repository is public, and GitHub
+# does not let a public repository call a reusable workflow or action that
+# lives in a private one. The workflow and the action under
+# .github/actions/image-security-watch change together with the shared copy.
+# This repository is public, so its runs bill no Actions minutes.
+#
+# Rollback: disable this workflow, wait for or cancel any run still in
+# progress (`gh run list --workflow image-security-watch.yml --status
+# in_progress`), confirm no new `security/image-` pull request appeared after
+# it, then revert it. Open security image pull requests stay as ordinary pull
+# requests.
+
+on:
+  schedule:
+    - cron: "53 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: List planned pull requests in the run summary, publish nothing and log the Slack message instead of posting it.
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      entries: ${{ steps.scan.outputs.entries }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Labels are keyed by digest and never change, so every run adds to
+      # the newest entry and reads no manifest for a known digest.
+      - name: Restore the source label cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/image-source-labels.json
+          key: image-source-labels-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: image-source-labels-
+
+      - name: Scan pinned images
+        id: scan
+        uses: ./.github/actions/image-security-watch
+        with:
+          mode: scan
+          ignore-images: rook ceph postgres
+          dry-run: ${{ inputs.dry-run == true }}
+          label-cache: ${{ runner.temp }}/image-source-labels.json
+          plan-file: ${{ runner.temp }}/image-security-plan.json
+          github-token: ${{ github.token }}
+
+      - name: Save the source label cache
+        if: always() && steps.scan.outputs.labels-changed == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/image-source-labels.json
+          key: image-source-labels-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Upload the plan
+        if: always() && steps.scan.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-security-plan
+          path: ${{ runner.temp }}/image-security-plan.json
+          retention-days: 7
+
+  publish:
+    needs: scan
+    # publish.ts itself refuses a run whose ref is not the default branch it
+    # reads from the API, so no event payload field gates the writes.
+    if: >-
+      always() && !inputs.dry-run && needs.scan.result == 'success' &&
+      needs.scan.outputs.entries > 0
+    # Two runs creating the same branch would race on the ref.
+    concurrency:
+      group: image-security-watch-${{ github.repository }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # The workflow token only checks out this watch's action: the app token
+    # below writes.
+    permissions:
+      contents: read
+    steps:
+      - name: Check for the app credentials
+        id: credentials
+        env:
+          APP_ID: ${{ secrets.ATLAS_AGENT_APP_ID }}
+        run: |
+          if [ -n "$APP_ID" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::ATLAS_AGENT_APP_ID is not set; nothing is published."
+            echo "Publish skipped: ATLAS_AGENT_APP_ID is not set." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      # Only this watch's own action; nothing else from the repository runs here.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.credentials.outputs.present == 'true'
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/actions/image-security-watch
+          sparse-checkout-cone-mode: false
+
+      - name: Download the plan
+        if: steps.credentials.outputs.present == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image-security-plan
+          path: ${{ runner.temp }}/image-security
+
+      # Labels are issue resources, hence issues: write. No workflows
+      # permission: a planned path under .github/ is refused before any write.
+      - name: Mint an app installation token
+        id: app-token
+        if: steps.credentials.outputs.present == 'true'
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          client-id: ${{ secrets.ATLAS_AGENT_APP_ID }}
+          private-key: ${{ secrets.ATLAS_AGENT_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-issues: write
+
+      - name: Publish planned pull requests
+        if: steps.credentials.outputs.present == 'true'
+        uses: ./.github/actions/image-security-watch
+        with:
+          mode: publish
+          plan-file: ${{ runner.temp }}/image-security/image-security-plan.json
+          publish-file: ${{ runner.temp }}/image-security-publish.json
+          github-token: ${{ steps.app-token.outputs.token }}
+
+      - name: Upload the publish result
+        if: always() && steps.credentials.outputs.present == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-security-publish
+          path: ${{ runner.temp }}/image-security-publish.json
+          if-no-files-found: ignore
+          retention-days: 7
+
+  report:
+    needs: [scan, publish]
+    if: always()
+    # One report at a time per repository, so two runs never both read a
+    # line as unposted. Delivery stays at-least-once: a post whose state save
+    # fails is posted again by the next run.
+    concurrency:
+      group: image-security-watch-report-${{ github.repository }}
+      cancel-in-progress: false
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      # Only this watch's own action; nothing else from the repository runs here.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/actions/image-security-watch
+          sparse-checkout-cone-mode: false
+
+      - name: Restore the report state
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/image-security-report-state.json
+          key: image-security-watch-report-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: image-security-watch-report-
+
+      - name: Download the plan
+        if: needs.scan.result == 'success'
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image-security-plan
+          path: ${{ runner.temp }}/image-security
+
+      # A failed publish still writes the entries it handled.
+      - name: Download the publish result
+        if: needs.publish.result == 'success' || needs.publish.result == 'failure'
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image-security-publish
+          path: ${{ runner.temp }}/image-security
+
+      - name: Report
+        id: report
+        uses: ./.github/actions/image-security-watch
+        with:
+          mode: report
+          dry-run: ${{ inputs.dry-run == true }}
+          plan-file: ${{ runner.temp }}/image-security/image-security-plan.json
+          publish-file: ${{ runner.temp }}/image-security/image-security-publish.json
+          state-file: ${{ runner.temp }}/image-security-report-state.json
+          github-token: ${{ github.token }}
+          scan-result: ${{ needs.scan.result }}
+          regenerate-result: skipped
+          publish-result: ${{ needs.publish.result }}
+          run-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
+          slack-channel-id: ${{ vars.SLACK_CHANNEL_ID }}
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+
+      - name: Save the report state
+        if: steps.report.outputs.save == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/image-security-report-state.json
+          key: image-security-watch-report-${{ github.run_id }}-${{ github.run_attempt }}
