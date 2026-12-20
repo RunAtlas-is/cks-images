@@ -8,8 +8,13 @@
 // in the ALERT_WATCH_ARTIFACT_KEY secret (PKCS#8 DER in base64), given only to
 // a step that runs before any repository script in its job. Each file has a
 // fresh AES-256-GCM key, wrapped with RSA-OAEP (SHA-256), and the artifact's
-// label is bound as associated data, so one artifact cannot stand in for
-// another.
+// label is bound as associated data, so an artifact sealed under one label
+// does not open under another. Anyone may seal with the public key; what
+// opening proves is only that the data was sealed for that label.
+//
+// The archive holds regular files and directories only: sealing follows
+// links, and opening refuses a link or any other kind of entry, so an
+// archive cannot point a reader at a file of the job that opens it.
 //
 //   bun seal.ts seal <label> <directory> <file> [entry ...]
 //   bun seal.ts open <label> <file> <directory>
@@ -17,8 +22,8 @@
 //
 // keygen writes a new public key to the file and the private key, base64, to
 // stdout only, for piping straight into `gh secret set`.
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, lstatSync, mkdirSync, readdirSync, renameSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 
 const MAGIC = "dependabot-alert-watch-seal-2\n";
 const NONCE_BYTES = 12;
@@ -95,17 +100,42 @@ export async function keygen(): Promise<{ publicPem: string; privateBase64: stri
 
 async function seal(label: string, directory: string, file: string, entries: string[]): Promise<void> {
   const key = await publicKey(readFileSync(PUBLIC_KEY_FILE, "utf8"));
-  const tar = Bun.spawnSync(["tar", "-czf", "-", "-C", directory, "--", ...(entries.length ? entries : ["."])], { stdout: "pipe", stderr: "pipe" });
+  const tar = Bun.spawnSync(
+    ["tar", "-czf", "-", "--dereference", "--hard-dereference", "-C", directory, "--", ...(entries.length ? entries : ["."])],
+    { stdout: "pipe", stderr: "pipe" },
+  );
   if (tar.exitCode !== 0) throw new Error(`tar of ${directory} failed: ${tar.stderr.toString().trim()}`);
+  mkdirSync(dirname(file), { recursive: true });
   writeFileSync(file, await sealBytes(key, label, new Uint8Array(tar.stdout)));
+}
+
+// The first entry under root that is not a regular file or a directory.
+export function irregularEntry(root: string): string | null {
+  for (const name of readdirSync(root, { recursive: true, encoding: "utf8" })) {
+    const stat = lstatSync(join(root, name));
+    if (!stat.isFile() && !stat.isDirectory()) return name;
+  }
+  return null;
 }
 
 async function open(label: string, file: string, directory: string): Promise<void> {
   const key = await privateKey(process.env.ARTIFACT_KEY);
   const plain = await openBytes(key, label, new Uint8Array(readFileSync(file)));
-  mkdirSync(directory, { recursive: true });
-  const tar = Bun.spawnSync(["tar", "-xzf", "-", "-C", directory, "--no-same-owner", "--no-same-permissions"], { stdin: plain, stdout: "pipe", stderr: "pipe" });
-  if (tar.exitCode !== 0) throw new Error(`Unpacking the ${label} artifact failed: ${tar.stderr.toString().trim()}`);
+  if (existsSync(directory)) throw new Error(`${directory} already exists; the ${label} artifact opens only into a new directory`);
+  // Unpacked beside the target and moved into place only once every entry
+  // reads as a regular file or a directory.
+  const staging = `${directory}.opening`;
+  rmSync(staging, { recursive: true, force: true });
+  mkdirSync(staging, { recursive: true });
+  try {
+    const tar = Bun.spawnSync(["tar", "-xzf", "-", "-C", staging, "--no-same-owner", "--no-same-permissions"], { stdin: plain, stdout: "pipe", stderr: "pipe" });
+    if (tar.exitCode !== 0) throw new Error(`Unpacking the ${label} artifact failed: ${tar.stderr.toString().trim()}`);
+    const irregular = irregularEntry(staging);
+    if (irregular !== null) throw new Error(`The ${label} artifact holds ${irregular}, which is not a regular file or a directory`);
+    renameSync(staging, directory);
+  } finally {
+    rmSync(staging, { recursive: true, force: true });
+  }
 }
 
 if (import.meta.main) {

@@ -7,9 +7,9 @@
 // allows one new attempt, whose new commit no earlier pull request points at.
 
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 import {
   type AgentContext,
@@ -461,10 +461,14 @@ if (import.meta.main) {
           writeFileSync(process.env.GITHUB_STEP_SUMMARY, `Model-proposed edits from ${result.model} passed validation.\n`, { flag: "a" });
         }
       }
+      // The edits name the alerts' packages, so they go to a file the job
+      // seals, never to a step output a later step's log would print.
+      const editsFile = required("EDITS_FILE");
+      mkdirSync(dirname(editsFile), { recursive: true });
+      writeFileSync(editsFile, result.edits);
       appendOutput({
         proposed: String(result.proposed),
         model: result.model,
-        edits: result.edits,
         reason: result.reason,
         rule: result.rule,
       });
