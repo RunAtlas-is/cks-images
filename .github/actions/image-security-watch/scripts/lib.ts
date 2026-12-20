@@ -278,11 +278,11 @@ export function globMatcher(glob: string): { test(path: string): boolean } {
           result = false;
           for (let at = p; !result && at <= path.length; at++) result = match(g + 2, at);
         } else if (glob[g] === "*") {
+          // Any run of characters up to the end of the segment.
+          const slash = path.indexOf("/", p);
+          const end = slash < 0 ? path.length : slash;
           result = false;
-          for (let at = p; !result && at <= path.length; at++) {
-            result = match(g + 1, at);
-            if (path[at] === "/") break;
-          }
+          for (let at = p; !result && at <= end; at++) result = match(g + 1, at);
         } else if (glob[g] === "?") {
           result = p < path.length && path[p] !== "/" && match(g + 1, p + 1);
         } else {
