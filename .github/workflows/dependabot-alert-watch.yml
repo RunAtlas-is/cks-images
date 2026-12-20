@@ -53,8 +53,8 @@ name: Dependabot alert watch
 #            ends the run when nothing needs fixing or reporting; a run with
 #            no unattended alert stops here;
 #   fix      lists the alerts again, then changes the working tree, installs
-#            and tests without any token, and uploads the result as an
-#            artifact;
+#            and tests without any token, and uploads the result as a
+#            sealed artifact;
 #   publish  mints the app token and writes the changed files through the
 #            GitHub API; it checks out only this watch's own action and
 #            runs nothing else from the repository;
@@ -122,6 +122,18 @@ name: Dependabot alert watch
 # SLACK_BOT_TOKEN is the repository secret and SLACK_CHANNEL_ID the
 # repository variable the failure notifier uses; without the token the
 # report job succeeds and its summary gives the alert count.
+#
+# This repository's run logs, summaries and artifacts are public, so they
+# carry counts only, and each alert's detail goes to Slack alone. Every
+# artifact a job hands to the next is sealed (scripts/seal.ts): a job seals
+# with the public key committed as artifact-key.pub.pem, so the jobs that run
+# install scripts hold no secret, and a job opens with the private key in the
+# repository secret ALERT_WATCH_ARTIFACT_KEY, in a step before any repository
+# script runs. Without that secret the fixer is skipped and the report runs.
+# A new key pair replaces both at once:
+# `bun .github/actions/dependabot-alert-watch/scripts/seal.ts keygen
+# .github/actions/dependabot-alert-watch/artifact-key.pub.pem | gh secret set
+# ALERT_WATCH_ARTIFACT_KEY`, then commit the public key.
 # ATLAS_AGENT_APP_ID and ATLAS_AGENT_PRIVATE_KEY are org Actions secrets for
 # the `atlas-cloud-agent` app, which needs contents and pull requests write on
 # the repository. OPENROUTER_API_KEY is the org Actions secret for the model
@@ -205,6 +217,7 @@ jobs:
           FIX_KEY: ${{ steps.list.outputs.fix-key }}
           REPORT_KEY: ${{ steps.list.outputs.report-key }}
           HAS_OPENROUTER_KEY: ${{ secrets.OPENROUTER_API_KEY != '' }}
+          HAS_ARTIFACT_KEY: ${{ secrets.ALERT_WATCH_ARTIFACT_KEY != '' }}
           AGENT_SWITCH: ${{ vars.DEPENDABOT_AGENT_FIX }}
           DRY_RUN: ${{ inputs.dry-run == true }}
         run: |
@@ -217,6 +230,8 @@ jobs:
             reason="an earlier run today tried these alerts and fixed none"
           elif [ "$HAS_APP_CREDENTIALS" != true ]; then
             reason="the ATLAS_AGENT_APP_ID and ATLAS_AGENT_PRIVATE_KEY secrets are not available to this workflow"
+          elif [ "$HAS_ARTIFACT_KEY" != true ]; then
+            reason="the ALERT_WATCH_ARTIFACT_KEY secret that opens the sealed fix is not available to this workflow"
           # A scheduled run is always on the default branch.
           elif [ "$EVENT_NAME" != schedule ] && [ "$REF_NAME" != "$DEFAULT_BRANCH" ]; then
             reason="the run is on ${REF_NAME}, not the default branch ${DEFAULT_BRANCH}"
@@ -326,12 +341,22 @@ jobs:
           # auto-merge, which the fast lane relies on.
           release-age-fast-lane: "true"
 
+      # Sealed with the committed public key: this job holds no secret.
+      - name: Seal the fix
+        if: steps.list.outputs.count > 0
+        uses: ./.github/actions/dependabot-alert-watch
+        with:
+          mode: seal
+          seal-label: dependabot-alert-fix
+          seal-directory: ${{ runner.temp }}/dependabot-alert-fix
+          seal-file: ${{ runner.temp }}/dependabot-alert-sealed/dependabot-alert-fix.sealed
+
       - name: Upload the fix
         if: steps.list.outputs.count > 0
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dependabot-alert-fix
-          path: ${{ runner.temp }}/dependabot-alert-fix
+          path: ${{ runner.temp }}/dependabot-alert-sealed/dependabot-alert-fix.sealed
           retention-days: 1
           if-no-files-found: error
 
@@ -346,13 +371,23 @@ jobs:
 
       # Its own artifact, so the job holding the model key downloads nothing
       # else this job's install scripts could have written.
+      - name: Seal the escalation context
+        if: steps.context.outputs.escalate-count > 0
+        uses: ./.github/actions/dependabot-alert-watch
+        with:
+          mode: seal
+          seal-label: dependabot-alert-agent-context
+          seal-directory: ${{ runner.temp }}/dependabot-alert-agent-context
+          seal-file: ${{ runner.temp }}/dependabot-alert-sealed/dependabot-alert-agent-context.sealed
+          seal-entries: context.json
+
       - name: Upload the escalation context
         id: upload-context
         if: steps.context.outputs.escalate-count > 0
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dependabot-alert-agent-context
-          path: ${{ runner.temp }}/dependabot-alert-agent-context/context.json
+          path: ${{ runner.temp }}/dependabot-alert-sealed/dependabot-alert-agent-context.sealed
           retention-days: 1
           if-no-files-found: error
 
@@ -397,7 +432,16 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dependabot-alert-fix
-          path: ${{ runner.temp }}/dependabot-alert-fix
+          path: ${{ runner.temp }}/dependabot-alert-sealed
+
+      - name: Open the fix
+        uses: ./.github/actions/dependabot-alert-watch
+        with:
+          mode: open
+          artifact-key: ${{ secrets.ALERT_WATCH_ARTIFACT_KEY }}
+          seal-label: dependabot-alert-fix
+          seal-file: ${{ runner.temp }}/dependabot-alert-sealed/dependabot-alert-fix.sealed
+          seal-directory: ${{ runner.temp }}/dependabot-alert-fix
 
       - name: Mint an app installation token
         id: app-token
@@ -627,7 +671,17 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.fix.outputs.context-artifact-id }}
-          path: ${{ runner.temp }}/dependabot-alert-agent-context
+          path: ${{ runner.temp }}/dependabot-alert-sealed
+
+      - name: Open the escalation context
+        if: steps.readback.outputs.cache-hit == 'true'
+        uses: ./.github/actions/dependabot-alert-watch
+        with:
+          mode: open
+          artifact-key: ${{ secrets.ALERT_WATCH_ARTIFACT_KEY }}
+          seal-label: dependabot-alert-agent-context
+          seal-file: ${{ runner.temp }}/dependabot-alert-sealed/dependabot-alert-agent-context.sealed
+          seal-directory: ${{ runner.temp }}/dependabot-alert-agent-context
 
       # No cache: the job holding the key restores nothing an Actions cache
       # entry could have written.
@@ -700,9 +754,19 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.fix.outputs.context-artifact-id }}
-          path: ${{ runner.temp }}/dependabot-alert-agent-context
+          path: ${{ runner.temp }}/dependabot-alert-sealed
 
-      # No token here: this step runs the repository's install and test
+      # The key reaches this step alone, before any repository script runs.
+      - name: Open the escalation context
+        uses: ./.github/actions/dependabot-alert-watch
+        with:
+          mode: open
+          artifact-key: ${{ secrets.ALERT_WATCH_ARTIFACT_KEY }}
+          seal-label: dependabot-alert-agent-context
+          seal-file: ${{ runner.temp }}/dependabot-alert-sealed/dependabot-alert-agent-context.sealed
+          seal-directory: ${{ runner.temp }}/dependabot-alert-agent-context
+
+      # No token or key here: this step runs the repository's install and test
       # scripts.
       - name: Apply the model-proposed edits
         id: apply
@@ -715,12 +779,21 @@ jobs:
           edits: ${{ needs.agent-propose.outputs.edits }}
           model: ${{ needs.agent-propose.outputs.model }}
 
+      # Sealed with the committed public key, after the scripts ran.
+      - name: Seal the model-proposed fix
+        uses: ./.github/actions/dependabot-alert-watch
+        with:
+          mode: seal
+          seal-label: dependabot-alert-agent-fix
+          seal-directory: ${{ runner.temp }}/dependabot-alert-agent-fix
+          seal-file: ${{ runner.temp }}/dependabot-alert-sealed/dependabot-alert-agent-fix.sealed
+
       - name: Upload the model-proposed fix
         id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dependabot-alert-agent-fix
-          path: ${{ runner.temp }}/dependabot-alert-agent-fix
+          path: ${{ runner.temp }}/dependabot-alert-sealed/dependabot-alert-agent-fix.sealed
           retention-days: 1
           if-no-files-found: error
 
@@ -762,13 +835,31 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.agent-apply.outputs.artifact-id }}
-          path: ${{ runner.temp }}/dependabot-alert-agent-fix
+          path: ${{ runner.temp }}/dependabot-alert-sealed
+
+      - name: Open the model-proposed fix
+        uses: ./.github/actions/dependabot-alert-watch
+        with:
+          mode: open
+          artifact-key: ${{ secrets.ALERT_WATCH_ARTIFACT_KEY }}
+          seal-label: dependabot-alert-agent-fix
+          seal-file: ${{ runner.temp }}/dependabot-alert-sealed/dependabot-alert-agent-fix.sealed
+          seal-directory: ${{ runner.temp }}/dependabot-alert-agent-fix
 
       - name: Download the escalation context
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.fix.outputs.context-artifact-id }}
-          path: ${{ runner.temp }}/dependabot-alert-agent-context
+          path: ${{ runner.temp }}/dependabot-alert-sealed
+
+      - name: Open the escalation context
+        uses: ./.github/actions/dependabot-alert-watch
+        with:
+          mode: open
+          artifact-key: ${{ secrets.ALERT_WATCH_ARTIFACT_KEY }}
+          seal-label: dependabot-alert-agent-context
+          seal-file: ${{ runner.temp }}/dependabot-alert-sealed/dependabot-alert-agent-context.sealed
+          seal-directory: ${{ runner.temp }}/dependabot-alert-agent-context
 
       - name: Mint an app installation token
         id: app-token
@@ -821,7 +912,21 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dependabot-alert-fix
-          path: ${{ runner.temp }}/dependabot-alert-fix
+          path: ${{ runner.temp }}/dependabot-alert-sealed
+
+      - name: Open the fix results
+        id: open
+        if: steps.download.outcome == 'success'
+        # A seal that does not open leaves the report without fix results
+        # rather than without a report.
+        continue-on-error: true
+        uses: ./.github/actions/dependabot-alert-watch
+        with:
+          mode: open
+          artifact-key: ${{ secrets.ALERT_WATCH_ARTIFACT_KEY }}
+          seal-label: dependabot-alert-fix
+          seal-file: ${{ runner.temp }}/dependabot-alert-sealed/dependabot-alert-fix.sealed
+          seal-directory: ${{ runner.temp }}/dependabot-alert-fix
 
       - name: Download the model-proposed fix results
         id: download-agent
@@ -829,7 +934,21 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.agent-apply.outputs.artifact-id }}
-          path: ${{ runner.temp }}/dependabot-alert-agent-fix
+          path: ${{ runner.temp }}/dependabot-alert-sealed
+
+      - name: Open the model-proposed fix results
+        id: open-agent
+        if: steps.download-agent.outcome == 'success'
+        # A seal that does not open leaves the report without fix results
+        # rather than without a report.
+        continue-on-error: true
+        uses: ./.github/actions/dependabot-alert-watch
+        with:
+          mode: open
+          artifact-key: ${{ secrets.ALERT_WATCH_ARTIFACT_KEY }}
+          seal-label: dependabot-alert-agent-fix
+          seal-file: ${{ runner.temp }}/dependabot-alert-sealed/dependabot-alert-agent-fix.sealed
+          seal-directory: ${{ runner.temp }}/dependabot-alert-agent-fix
 
       - name: Report unattended alerts
         id: report
@@ -837,12 +956,12 @@ jobs:
         with:
           min-age-hours: "12"
           dry-run: ${{ inputs.dry-run == true }}
-          fix-directory: ${{ steps.download.outcome == 'success' && format('{0}/dependabot-alert-fix', runner.temp) || '' }}
+          fix-directory: ${{ steps.open.outcome == 'success' && format('{0}/dependabot-alert-fix', runner.temp) || '' }}
           pull-request-url: ${{ needs.publish.outputs.pull-request-url }}
           # A failed publish job leaves no note, and the pull request then
           # reads as having no auto-merge.
           auto-merge-note: ${{ needs.publish.outputs.auto-merge-note }}
-          agent-directory: ${{ steps.download-agent.outcome == 'success' && format('{0}/dependabot-alert-agent-fix', runner.temp) || '' }}
+          agent-directory: ${{ steps.open-agent.outcome == 'success' && format('{0}/dependabot-alert-agent-fix', runner.temp) || '' }}
           agent-pull-request-url: ${{ needs.publish-agent.outputs.pull-request-url }}
           agent-reason: ${{ needs.agent-apply.outputs.reason || needs.agent-propose.outputs.reason || (needs.publish-agent.result == 'failure' && 'publish-failed') || '' }}
           agent-url: ${{ needs.agent-propose.outputs.url }}

@@ -37,6 +37,9 @@ jobs:
         working-directory: index
         run: bun test
 
+      - name: Test the alert watch seal
+        run: bun test ./.github/actions/dependabot-alert-watch/scripts/seal.test.ts
+
       - name: Lint shell scripts
         run: |
           set -euo pipefail

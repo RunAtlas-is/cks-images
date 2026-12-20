@@ -6,7 +6,7 @@
 // gets no model call, whatever its pull requests say; deleting the branch
 // allows one new attempt, whose new commit no earlier pull request points at.
 
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -387,14 +387,10 @@ export const opencodeRunner = (print: boolean): RunModel => async (model, prompt
   }
 };
 
-// Raw model output goes to the log with workflow commands switched off, so
-// nothing in it can set an output, a variable or a mask.
+// Raw model output names the alerts' packages, and this repository's run
+// logs are public, so only its size goes to the log.
 function printRaw(label: string, text: string): void {
-  const token = randomUUID().replaceAll("-", "");
-  console.log(`Raw output of ${label}:`);
-  console.log(`::stop-commands::${token}`);
-  console.log(text);
-  console.log(`::${token}::`);
+  console.log(`Raw output of ${label}: ${text.length} characters, not logged.`);
 }
 
 // A fixed run of the `none` policy: the prompt asks for a shell command and

@@ -104,6 +104,29 @@ inputs:
     description: OpenRouter API key, for `agent-propose` and `agent-probe` only.
     required: false
     default: ""
+  artifact-key:
+    description: >-
+      `open` only: ALERT_WATCH_ARTIFACT_KEY, the private key that opens the
+      sealed alert data a job hands to the next. `seal` takes none: it seals
+      with the committed artifact-key.pub.pem.
+    required: false
+    default: ""
+  seal-label:
+    description: "`seal` and `open` only: the artifact's name, bound into the seal."
+    required: false
+    default: ""
+  seal-directory:
+    description: "`seal`: the directory whose files are sealed; `open`: the directory they are unpacked to."
+    required: false
+    default: ""
+  seal-file:
+    description: "`seal`: the sealed file written; `open`: the sealed file read."
+    required: false
+    default: ""
+  seal-entries:
+    description: "`seal` only: space-separated entries of `seal-directory` to seal; empty seals all of it."
+    required: false
+    default: ""
   agent-pull-request-url:
     description: "`report` only: the model-proposed fix pull request this run opened."
     required: false
@@ -222,6 +245,31 @@ runs:
         # No job restores or saves a Bun binary through the Actions cache;
         # the job holding the model key must not read a cache entry.
         no-cache: true
+
+    # This repository is public and any signed-in user can download its
+    # artifacts, so alert data crosses between jobs only sealed
+    # (scripts/seal.ts).
+    - name: Seal the artifact
+      if: inputs.mode == 'seal'
+      shell: bash
+      env:
+        LABEL: ${{ inputs.seal-label }}
+        DIRECTORY: ${{ inputs.seal-directory }}
+        FILE: ${{ inputs.seal-file }}
+        ENTRIES: ${{ inputs.seal-entries }}
+      run: |
+        read -r -a entries <<< "$ENTRIES"
+        bun "${GITHUB_ACTION_PATH}/scripts/seal.ts" seal "$LABEL" "$DIRECTORY" "$FILE" "${entries[@]}"
+
+    - name: Open the artifact
+      if: inputs.mode == 'open'
+      shell: bash
+      env:
+        ARTIFACT_KEY: ${{ inputs.artifact-key }}
+        LABEL: ${{ inputs.seal-label }}
+        DIRECTORY: ${{ inputs.seal-directory }}
+        FILE: ${{ inputs.seal-file }}
+      run: bun "${GITHUB_ACTION_PATH}/scripts/seal.ts" open "$LABEL" "$FILE" "$DIRECTORY"
 
     - name: Report unattended alerts
       id: report

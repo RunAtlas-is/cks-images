@@ -988,7 +988,6 @@ export async function applyFixes(
       }
       const before = snapshot(project, runner);
       try {
-        runner.log(`Fixing alert #${alert.number} (${name} ${range}) in ${project.lockfile}`);
         if (lane && "entry" in lane && project.manager === "pnpm") {
           const text = runner.read(workspacePath) ?? "";
           const edited = addReleaseAgeExclude(text, lane.entry, excludeComment(alert.securityAdvisory?.ghsaId ?? "", lane.entry));
@@ -1509,16 +1508,19 @@ export function childEnvironment(env: Record<string, string | undefined>): Recor
 
 export const workingTreeRunner: Runner = {
   run(command, cwd) {
-    console.log(`$ (cd ${cwd} && ${command.join(" ")})`);
+    // This repository's run logs are public and its alerts are not, so the
+    // log names the tool and its exit status only: a package manager's
+    // arguments and output name the packages being fixed.
     // CI=true keeps test runners such as Vitest out of watch mode.
     const result = Bun.spawnSync(command, {
       cwd,
       env: { ...childEnvironment(process.env), CI: "true" },
       stdin: "ignore",
-      stdout: "inherit",
-      stderr: "inherit",
+      stdout: "ignore",
+      stderr: "ignore",
       timeout: 20 * 60 * 1000,
     });
+    console.log(`$ ${command[0]} ${command[1] ?? ""}: exit ${result.exitCode}`);
     return result.exitCode === 0;
   },
   read(path) {
@@ -1687,19 +1689,20 @@ async function list(): Promise<void> {
   );
 }
 
-function summaryTable(repo: string, outcomes: FixOutcome[]): string {
-  const rows = outcomes.map(
-    (o) =>
-      `| [#${o.number}](https://github.com/${repo}/security/dependabot/${o.number}) | ${o.ghsaId} | \`${o.packageName}\` in \`${o.manifestPath}\` | ${o.status} | ${o.detail.replaceAll("|", "\\|")} |`,
-  );
+// The counts only: this repository's run summaries are public and its alerts
+// are not, so each alert's detail goes to the Slack report alone.
+function summaryTable(_repo: string, outcomes: FixOutcome[]): string {
   return [
     "### Dependabot alert fixer",
     "",
-    "| Alert | Advisory | Package | Result | Detail |",
-    "| --- | --- | --- | --- | --- |",
-    ...rows,
+    countLine(outcomes),
     "",
   ].join("\n");
+}
+
+function countLine(outcomes: FixOutcome[]): string {
+  const fixed = outcomes.filter((o) => o.status === "fixed").length;
+  return `${outcomes.length} alert(s): ${fixed} fixed, ${outcomes.length - fixed} not fixed.`;
 }
 
 async function apply(): Promise<void> {
@@ -1728,14 +1731,12 @@ async function apply(): Promise<void> {
     ...(report.pruned.length > 0 ? { pruned: report.pruned } : {}),
   };
   writeFileSync(join(fixDirectory, "results.json"), JSON.stringify(results, null, 2));
-  for (const o of outcomes) {
-    console.log(`#${o.number} ${o.packageName}: ${o.status}, ${o.detail}`);
-  }
+  console.log(countLine(outcomes));
   if (files.length > 0) {
-    console.log(`Changed files: ${files.join(", ")}`);
+    console.log(`${files.length} file(s) changed.`);
   }
   if (report.pruned.length > 0) {
-    console.log(`Removed release age exclusions old enough to drop: ${report.pruned.join(", ")}`);
+    console.log(`Removed ${report.pruned.length} release age exclusion(s) old enough to drop.`);
   }
   appendFile("GITHUB_STEP_SUMMARY", summaryTable(repo, outcomes));
   appendFile("GITHUB_OUTPUT", `fixed=${fixedCount}\n`);
