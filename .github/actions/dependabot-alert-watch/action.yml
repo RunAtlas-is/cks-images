@@ -86,8 +86,11 @@ inputs:
       The commit the fix job read, for `publish` with `kind: agent`.
     required: false
     default: ""
-  edits:
-    description: The validated edit list `agent-propose` returned (JSON).
+  edits-file:
+    description: >-
+      The file of the validated edit list (JSON): `agent-propose` writes it,
+      `agent-apply` and `publish` with `kind: agent` read it. A file, not a
+      value, so no step's log prints the edits.
     required: false
     default: ""
   model:
@@ -102,6 +105,29 @@ inputs:
     default: ""
   openrouter-api-key:
     description: OpenRouter API key, for `agent-propose` and `agent-probe` only.
+    required: false
+    default: ""
+  artifact-key:
+    description: >-
+      `open` only: ALERT_WATCH_ARTIFACT_KEY, the private key that opens the
+      sealed alert data a job hands to the next. `seal` takes none: it seals
+      with the committed artifact-key.pub.pem.
+    required: false
+    default: ""
+  seal-label:
+    description: "`seal` and `open` only: the artifact's name, bound into the seal."
+    required: false
+    default: ""
+  seal-directory:
+    description: "`seal`: the directory whose files are sealed; `open`: the directory they are unpacked to."
+    required: false
+    default: ""
+  seal-file:
+    description: "`seal`: the sealed file written; `open`: the sealed file read."
+    required: false
+    default: ""
+  seal-entries:
+    description: "`seal` only: space-separated entries of `seal-directory` to seal; empty seals all of it."
     required: false
     default: ""
   agent-pull-request-url:
@@ -200,9 +226,6 @@ outputs:
   model:
     description: The model id whose edits `agent-propose` returned.
     value: ${{ steps.agent-propose.outputs.model }}
-  edits:
-    description: The validated edit list from `agent-propose` (compact JSON).
-    value: ${{ steps.agent-propose.outputs.edits }}
   lockfile-sha256:
     description: >-
       SHA-256 of each lockfile `agent-apply` resolved, recorded before any
@@ -222,6 +245,31 @@ runs:
         # No job restores or saves a Bun binary through the Actions cache;
         # the job holding the model key must not read a cache entry.
         no-cache: true
+
+    # This repository is public and any signed-in user can download its
+    # artifacts, so alert data crosses between jobs only sealed
+    # (scripts/seal.ts).
+    - name: Seal the artifact
+      if: inputs.mode == 'seal'
+      shell: bash
+      env:
+        LABEL: ${{ inputs.seal-label }}
+        DIRECTORY: ${{ inputs.seal-directory }}
+        FILE: ${{ inputs.seal-file }}
+        ENTRIES: ${{ inputs.seal-entries }}
+      run: |
+        read -r -a entries <<< "$ENTRIES"
+        bun "${GITHUB_ACTION_PATH}/scripts/seal.ts" seal "$LABEL" "$DIRECTORY" "$FILE" "${entries[@]}"
+
+    - name: Open the artifact
+      if: inputs.mode == 'open'
+      shell: bash
+      env:
+        ARTIFACT_KEY: ${{ inputs.artifact-key }}
+        LABEL: ${{ inputs.seal-label }}
+        DIRECTORY: ${{ inputs.seal-directory }}
+        FILE: ${{ inputs.seal-file }}
+      run: bun "${GITHUB_ACTION_PATH}/scripts/seal.ts" open "$LABEL" "$FILE" "$DIRECTORY"
 
     - name: Report unattended alerts
       id: report
@@ -289,12 +337,17 @@ runs:
         KIND: ${{ inputs.kind }}
         AGENT_KEY: ${{ inputs.agent-key }}
         BASE_SHA: ${{ inputs.base-sha }}
-        EDITS: ${{ inputs.edits }}
+        EDITS_FILE: ${{ inputs.edits-file }}
         MODEL: ${{ inputs.model }}
         CONTEXT_FILE: ${{ inputs.context-file }}
         CONTEXT_SHA256: ${{ inputs.context-sha256 }}
         LOCKFILE_SHA256: ${{ inputs.lockfile-sha256 }}
-      run: bun "${GITHUB_ACTION_PATH}/scripts/publish.ts"
+      run: |
+        if [ -n "$EDITS_FILE" ]; then
+          EDITS="$(< "$EDITS_FILE")"
+          export EDITS
+        fi
+        bun "${GITHUB_ACTION_PATH}/scripts/publish.ts"
 
     # Best effort: a failure leaves escalate-count at 0 and a warning.
     - name: Write the escalation context
@@ -325,6 +378,7 @@ runs:
         CONTEXT_FILE: ${{ inputs.context-file }}
         CONTEXT_SHA256: ${{ inputs.context-sha256 }}
         OPENROUTER_API_KEY: ${{ inputs.openrouter-api-key }}
+        EDITS_FILE: ${{ inputs.edits-file }}
       run: bun "${GITHUB_ACTION_PATH}/scripts/agent.ts" propose
 
     - name: Probe the model's tool policy
@@ -344,9 +398,14 @@ runs:
         AGENT_DIRECTORY: ${{ inputs.agent-directory }}
         CONTEXT_FILE: ${{ inputs.context-file }}
         CONTEXT_SHA256: ${{ inputs.context-sha256 }}
-        EDITS: ${{ inputs.edits }}
+        EDITS_FILE: ${{ inputs.edits-file }}
         MODEL: ${{ inputs.model }}
-      run: bun "${GITHUB_ACTION_PATH}/scripts/fix.ts" agent-resolve
+      run: |
+        if [ -n "$EDITS_FILE" ]; then
+          EDITS="$(< "$EDITS_FILE")"
+          export EDITS
+        fi
+        bun "${GITHUB_ACTION_PATH}/scripts/fix.ts" agent-resolve
 
     # No token here: this step runs the repository's install and test
     # scripts.
