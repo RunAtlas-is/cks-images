@@ -161,13 +161,11 @@ query($owner: String!, $name: String!, $cursor: String) {
 export function pullRequestUpdates(pull: PullRequest, packageName: string): boolean {
   const name = packageName.toLowerCase();
   const text = `${pull.title}\n${pull.body ?? ""}`.toLowerCase();
-  const branchName = name.replace(/^@/, "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const branch = new RegExp(`(^|/)${branchName}-\\d+\\.\\d+[^/]*$`);
   return (
     text.includes(`bump ${name} from`) ||
     text.includes(`[${name}](`) ||
     text.includes(`\`${name}\``) ||
-    branch.test(pull.head.ref.toLowerCase())
+    branchUpdates(pull.head.ref.toLowerCase(), name.replace(/^@/, ""))
   );
 }
 
@@ -201,12 +199,25 @@ export interface CoveringPullRequest {
   covers: (alert: AlertNode) => boolean;
 }
 
+// Whether a branch name ends in "<name>-<major>.<minor>...", the name starting
+// the branch or following a "/": compared as text, so the package name is
+// never read as a pattern.
+export function branchUpdates(ref: string, name: string): boolean {
+  const prefix = `${name}-`;
+  for (let at = ref.indexOf(prefix); at >= 0; at = ref.indexOf(prefix, at + 1)) {
+    if (at > 0 && ref[at - 1] !== "/") continue;
+    if (/^\d+\.\d+[^/]*$/.test(ref.slice(at + prefix.length))) return true;
+  }
+  return false;
+}
+
 // The open pull requests the fixer wrote and the alerts each one fixes. The
 // deterministic one names its advisories by GHSA id. A model-proposed one
 // fixes only the alerts it links, so it covers them by alert number: another
 // alert of the same advisory, in a project it left alone, stays uncovered.
 export function fixPullRequests(pulls: PullRequest[], repo: string): CoveringPullRequest[] {
-  const link = new RegExp(`https://github\\.com/${repo.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/security/dependabot/(\\d+)\\b`, "g");
+  // Every Dependabot alert link, its repository compared as text afterwards.
+  const link = /https:\/\/github\.com\/([^/\s]+\/[^/\s]+)\/security\/dependabot\/(\d+)\b/g;
   return pulls
     .filter((pull) => fixerAuthored(pull, repo))
     .flatMap((pull): CoveringPullRequest[] => {
@@ -216,7 +227,7 @@ export function fixPullRequests(pulls: PullRequest[], repo: string): CoveringPul
         return [{ ...base, agent: false, covers: (alert) => ghsaIds.has(alert.securityAdvisory?.ghsaId ?? "") }];
       }
       if (pull.head.ref.startsWith(AGENT_BRANCH_PREFIX)) {
-        const numbers = new Set([...(pull.body ?? "").matchAll(link)].map((match) => Number(match[1])));
+        const numbers = new Set([...(pull.body ?? "").matchAll(link)].filter((match) => match[1] === repo).map((match) => Number(match[2])));
         return [{ ...base, agent: true, covers: (alert) => numbers.has(alert.number) }];
       }
       return [];
@@ -229,11 +240,10 @@ export function uncoveredAlerts(unattended: AlertNode[], pulls: PullRequest[], r
   return unattended.filter((alert) => !covering.some((pull) => pull.covers(alert)));
 }
 
+// Slack's three control characters as its entities, in one pass.
+const SLACK_ENTITIES: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;" };
 export function escapeSlack(value: string): string {
-  return value
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;");
+  return value.replace(/[&<>]/g, (character) => SLACK_ENTITIES[character]);
 }
 
 function describeOutcome(alert: AlertNode, fix: FixOutcome | undefined): string {

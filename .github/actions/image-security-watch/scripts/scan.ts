@@ -400,8 +400,8 @@ export class GitHubReader {
 export function packageNamesProject(name: string, project: string): boolean {
   const lower = name.toLowerCase();
   const repository = project.toLowerCase();
-  const escaped = repository.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return lower === `github.com/${repository}` || new RegExp(`^github\\.com/${escaped}/v\\d+$`).test(lower) || lower === repository.split("/")[1];
+  const versioned = `github.com/${repository}/v`;
+  return lower === `github.com/${repository}` || (lower.startsWith(versioned) && /^\d+$/.test(lower.slice(versioned.length))) || lower === repository.split("/")[1];
 }
 
 // The advisory's entries for this project whose range holds the pinned

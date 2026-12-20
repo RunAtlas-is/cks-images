@@ -37,8 +37,8 @@ jobs:
         working-directory: index
         run: bun test
 
-      - name: Test the alert watch seal
-        run: bun test ./.github/actions/dependabot-alert-watch/scripts/seal.test.ts
+      - name: Test the watch actions
+        run: bun test ./.github/actions/dependabot-alert-watch/scripts/seal.test.ts ./.github/actions/dependabot-alert-watch/scripts/matchers.test.ts ./.github/actions/image-security-watch/scripts/matchers.test.ts
 
       - name: Lint shell scripts
         run: |
