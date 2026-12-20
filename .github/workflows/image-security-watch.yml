@@ -245,3 +245,10 @@ jobs:
           slack-channel-id: ${{ vars.SLACK_CHANNEL_ID }}
         env:
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+
+      - name: Save the report state
+        if: steps.report.outputs.save == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/image-security-report-state.json
+          key: image-security-watch-report-${{ github.run_id }}-${{ github.run_attempt }}
