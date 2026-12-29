@@ -71,7 +71,15 @@ Manual inputs:
 
 Use `force_rebuild` only for an unpublished or explicitly revoked object. A CKS
 ISO that CloudStack has registered is immutable, because the supported version
-points at its URL and checksum.
+points at its URL and checksum. To replace one, add the version to
+`ISO_REVISIONS` in `.github/workflows/cks-images.yml`: the next build publishes
+it under a new name, the manifest offers that build, and the sync disables the
+earlier registration once the new one is `Ready`. Removing the entry returns the
+manifest to the first build.
+
+Before an ISO is signed, `scripts/check-image-archives.sh` reads every image
+archive back out of it. The build ends when an archive is cut short, lacks a
+layer, or differs from the image its registry serves.
 
 A failed run posts to `SLACK_CHANNEL_ID` with `SLACK_BOT_TOKEN`; leaving the
 variable unset disables the notification.
@@ -118,7 +126,7 @@ or bucket administration permission.
 
 Object layout under `<ARTIFACT_BASE_URL>/<S3_PREFIX>`:
 
-- `setup-v<k8s>-calico<calico>-cs<major.minor>[-ccm<digest12>]-<arch>-<machine>.iso`
+- `setup-v<k8s>-calico<calico>[-r<revision>]-cs<major.minor>[-ccm<digest12>]-<arch>-<machine>.iso`
 - the same name with `.sha256` and `.asc`
 - `CHECKSUM-<minor>` and `CHECKSUM-<minor>.asc`
 

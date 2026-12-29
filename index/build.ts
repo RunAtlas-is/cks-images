@@ -70,6 +70,14 @@ const CLOUDSTACK_FORMAT = process.env.CLOUDSTACK_FORMAT ?? "4.22";
 // it), or null when ISOs keep the upstream controller. The manifest offers one
 // artifact per version and prefers the one carrying this marker.
 const CCM_MARKER = /@sha256:([0-9a-f]{12})[0-9a-f]{52}$/.exec(process.env.CCM_IMAGE ?? "")?.[1] ?? null;
+// Rebuilt Kubernetes versions and the revision each ships, as scripts/build-iso.sh
+// reads them: "<version>=<revision>" separated by spaces.
+const ISO_REVISIONS = new Map(
+  (process.env.ISO_REVISIONS ?? "").split(/\s+/).filter(Boolean).map((entry): [string, string] => {
+    const [version = "", revision = ""] = entry.split("=");
+    return [version, revision];
+  }),
+);
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DIST = process.env.DIST_DIR ?? join(HERE, "dist");
@@ -93,6 +101,7 @@ type ParsedIso = {
   patch: number;
   version: string;
   minorKey: string;
+  revision: string | null;
   formatTag: string | null;
   ccmMarker: string | null;
   sourceArch: string;
@@ -220,7 +229,7 @@ function formatTimestamp(d: Date): string {
 }
 
 const isoNameRe =
-  /^setup-v(\d+)\.(\d+)\.(\d+)-[^-]+(?:-cs(\d+\.\d+))?(?:-ccm([0-9a-f]{12}))?-(amd64|arm64)(?:-(x86_64|aarch64))?\.iso$/;
+  /^setup-v(\d+)\.(\d+)\.(\d+)-[^-]+(?:-r(\d+))?(?:-cs(\d+\.\d+))?(?:-ccm([0-9a-f]{12}))?-(amd64|arm64)(?:-(x86_64|aarch64))?\.iso$/;
 function cloudstackArch(sourceArch: string, explicitArch?: string): string {
   if (explicitArch) return explicitArch;
   return sourceArch === "arm64" ? "aarch64" : "x86_64";
@@ -228,31 +237,36 @@ function cloudstackArch(sourceArch: string, explicitArch?: string): string {
 
 function parseIso(name: string): ParsedIso | null {
   const m = isoNameRe.exec(name);
-  if (!m || !m[1] || !m[2] || !m[3] || !m[6]) return null;
+  if (!m || !m[1] || !m[2] || !m[3] || !m[7]) return null;
   const major = Number(m[1]), minor = Number(m[2]), patch = Number(m[3]);
-  const sourceArch = m[6];
+  const sourceArch = m[7];
   return {
     major, minor, patch,
     version: `${major}.${minor}.${patch}`,
     minorKey: `${major}.${minor}`,
-    formatTag: m[4] ?? null,
-    ccmMarker: m[5] ?? null,
+    revision: m[4] ?? null,
+    formatTag: m[5] ?? null,
+    ccmMarker: m[6] ?? null,
     sourceArch,
-    cloudstackArch: cloudstackArch(sourceArch, m[7]),
+    cloudstackArch: cloudstackArch(sourceArch, m[8]),
     sortKey: major * 1_000_000 + minor * 1_000 + patch,
   };
 }
 
 // CloudStack registers one artifact per Kubernetes version, so the manifest
-// offers exactly one: the build carrying the current CCM marker, else the
-// unmarked upstream-controller build, else the newest other build. Rolling
-// CCM_IMAGE back therefore returns every version to the artifact it had.
+// offers exactly one: of the builds with the revision ISO_REVISIONS names, the
+// one carrying the current CCM marker, else the unmarked upstream-controller
+// build, else the newest other build. Rolling CCM_IMAGE or ISO_REVISIONS back
+// therefore returns every version to the artifact it had.
 function preferredArtifact<T extends { entry: Entry; iso: ParsedIso }>(all: T[], iso: ParsedIso): T | undefined {
   const rank = (candidate: ParsedIso) =>
     candidate.ccmMarker === CCM_MARKER ? 0 : candidate.ccmMarker === null ? 1 : 2;
+  const revision = ISO_REVISIONS.get(iso.version) ?? null;
+  const otherRevision = (candidate: ParsedIso) => Number(candidate.revision !== revision);
   return all
     .filter((other) => other.iso.version === iso.version && other.iso.cloudstackArch === iso.cloudstackArch)
-    .sort((a, b) => rank(a.iso) - rank(b.iso) || b.entry.modified.getTime() - a.entry.modified.getTime())[0];
+    .sort((a, b) =>
+      otherRevision(a.iso) - otherRevision(b.iso) || rank(a.iso) - rank(b.iso) || b.entry.modified.getTime() - a.entry.modified.getTime())[0];
 }
 
 function buildManifest(args: {
