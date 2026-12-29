@@ -35,6 +35,9 @@
 #                         the upstream manifest and its v1.2.0 image
 #   CCM_SOURCE_COMMIT     apache/cloudstack-kubernetes-provider commit whose
 #                         deployment.yaml carries CCM_IMAGE; required with it
+#   ISO_REVISIONS         rebuilds of single Kubernetes versions, as
+#                         <version>=<revision> separated by spaces, e.g.
+#                         "1.36.8=2"; the ISO name carries -r<revision>
 
 set -euo pipefail
 
@@ -90,7 +93,20 @@ if [[ ! "${CNI_YAML_URL}" =~ /calico/v([0-9]+\.[0-9]+\.[0-9]+)/ ]]; then
   exit 1
 fi
 CALICO_VERSION="${BASH_REMATCH[1]}"
-BUILD_NAME="setup-v${K8S_VERSION}-calico${CALICO_VERSION}-cs${CS_FORMAT}${CCM_MARKER}-${ARCH}"
+# Revision marker: a published ISO never changes, because CloudStack registers
+# its URL with its checksum. Rebuilding one Kubernetes version from the same
+# pins takes a new name. The workflow's object key derives the same marker.
+REVISION_MARKER=""
+for entry in ${ISO_REVISIONS:-}; do
+  if [[ ! "${entry}" =~ ^([0-9]+\.[0-9]+\.[0-9]+)=([1-9][0-9]*)$ ]]; then
+    echo "!! ISO_REVISIONS must hold <version>=<revision> entries, got ${entry}" >&2
+    exit 1
+  fi
+  if [[ "${BASH_REMATCH[1]}" == "${K8S_VERSION}" ]]; then
+    REVISION_MARKER="-r${BASH_REMATCH[2]}"
+  fi
+done
+BUILD_NAME="setup-v${K8S_VERSION}-calico${CALICO_VERSION}${REVISION_MARKER}-cs${CS_FORMAT}${CCM_MARKER}-${ARCH}"
 
 mkdir -p "$OUTPUT_DIR"
 workdir="$(mktemp -d)"
@@ -138,6 +154,17 @@ if [[ -n "${CCM_MARKER}" ]]; then
     "$workdir/create-kubernetes-binaries-iso.sh"
   echo ">> Cloud controller manager: ${CCM_IMAGE} (manifest from ${CCM_SOURCE_COMMIT})"
 fi
+
+# `ctr image export` hands the archive over through containerd's transfer
+# service and can exit before it has written the last bytes. --local writes the
+# archive in the ctr process itself, which ends when the file is complete.
+export_call='sudo ctr image export "'
+if [[ "$(grep -cF "$export_call" "$workdir/create-kubernetes-binaries-iso.sh")" != 1 ]]; then
+  echo "!! Upstream script at ${UPSTREAM_REF} no longer exports images as expected" >&2
+  exit 1
+fi
+sed -i 's/sudo ctr image export "/sudo ctr image export --local "/' \
+  "$workdir/create-kubernetes-binaries-iso.sh"
 
 # The ISO carries manifests/dashboard.yaml, a stand-in that satisfies the
 # release's dashboard wait without running the Kubernetes Dashboard.
@@ -194,6 +221,15 @@ if [[ -n "${CCM_MARKER}" ]]; then
     exit 1
   fi
 fi
+
+# Archive gate: read every image archive back out of the finished ISO and check
+# it whole against its registry.
+echo ">> Checking the image archives"
+mkdir "$workdir/archives"
+while IFS= read -r archive; do
+  isoinfo -R -i "$iso_path" -x "$archive" > "$workdir/archives/${archive##*/}"
+done < <(isoinfo -R -f -i "$iso_path" | grep -E '^/docker/[^/]+\.tar$')
+"$(dirname "${BASH_SOURCE[0]}")/check-image-archives.sh" "$workdir/archives" "$ARCH"
 
 echo ">> Built $iso_path ($(du -h "$iso_path" | cut -f1))"
 sha256sum "$iso_path" > "${iso_path}.sha256"

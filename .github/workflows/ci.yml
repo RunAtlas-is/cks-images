@@ -40,6 +40,9 @@ jobs:
       - name: Test the watch actions
         run: bun test ./.github/actions/dependabot-alert-watch/scripts/seal.test.ts ./.github/actions/dependabot-alert-watch/scripts/matchers.test.ts ./.github/actions/image-security-watch/scripts/matchers.test.ts
 
+      - name: Test the image archive check
+        run: bun test ./scripts/check-image-archives.test.ts
+
       - name: Lint shell scripts
         run: |
           set -euo pipefail

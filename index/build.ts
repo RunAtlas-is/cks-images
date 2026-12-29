@@ -220,7 +220,7 @@ function formatTimestamp(d: Date): string {
 }
 
 const isoNameRe =
-  /^setup-v(\d+)\.(\d+)\.(\d+)-[^-]+(?:-cs(\d+\.\d+))?(?:-ccm([0-9a-f]{12}))?-(amd64|arm64)(?:-(x86_64|aarch64))?\.iso$/;
+  /^setup-v(\d+)\.(\d+)\.(\d+)-[^-]+(?:-r\d+)?(?:-cs(\d+\.\d+))?(?:-ccm([0-9a-f]{12}))?-(amd64|arm64)(?:-(x86_64|aarch64))?\.iso$/;
 function cloudstackArch(sourceArch: string, explicitArch?: string): string {
   if (explicitArch) return explicitArch;
   return sourceArch === "arm64" ? "aarch64" : "x86_64";
@@ -246,7 +246,8 @@ function parseIso(name: string): ParsedIso | null {
 // CloudStack registers one artifact per Kubernetes version, so the manifest
 // offers exactly one: the build carrying the current CCM marker, else the
 // unmarked upstream-controller build, else the newest other build. Rolling
-// CCM_IMAGE back therefore returns every version to the artifact it had.
+// CCM_IMAGE back therefore returns every version to the artifact it had. Among
+// equals the newest wins, so a rebuild (-r<revision>) replaces the first build.
 function preferredArtifact<T extends { entry: Entry; iso: ParsedIso }>(all: T[], iso: ParsedIso): T | undefined {
   const rank = (candidate: ParsedIso) =>
     candidate.ccmMarker === CCM_MARKER ? 0 : candidate.ccmMarker === null ? 1 : 2;

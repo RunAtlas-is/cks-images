@@ -71,6 +71,9 @@ env:
   # change to new-cluster creation (docs/cloudstack-integration.md).
   CCM_IMAGE: ghcr.io/runatlas-is/cks-images/cloudstack-kubernetes-provider@sha256:aeec863d50ff4e7915137ab8ef43ba35ea754c20f7bf5455ab46f104710ebe30
   CCM_SOURCE_COMMIT: 5147f76478f66191513d8741ffd8800a35684fc2
+  # Rebuilds of single Kubernetes versions, <version>=<revision> separated by
+  # spaces. An entry gives that version a new ISO name and leaves the others.
+  ISO_REVISIONS: "1.36.8=2"
 
 jobs:
   minors:
@@ -145,7 +148,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            ca-certificates containerd curl genisoimage gnupg jq unzip
+            ca-certificates containerd curl genisoimage gnupg jq skopeo unzip
           # The runner image ships the AWS CLI; fail loudly if that changes
           # rather than installing an unverified build.
           command -v aws >/dev/null 2>&1 || { echo "aws CLI is missing from the runner image" >&2; exit 1; }
@@ -215,8 +218,15 @@ jobs:
             exit 1
           fi
           calico_version="${BASH_REMATCH[1]}"
+          # Same revision marker as scripts/build-iso.sh.
+          revision_marker=""
+          for entry in ${ISO_REVISIONS}; do
+            if [[ "${entry%%=*}" == "$latest" ]]; then
+              revision_marker="-r${entry#*=}"
+            fi
+          done
           echo "k8s_version=$latest" >> "$GITHUB_OUTPUT"
-          echo "object_key=${prefix}setup-v${latest}-calico${calico_version}-cs${cs_format}${ccm_marker}-amd64-x86_64.iso" >> "$GITHUB_OUTPUT"
+          echo "object_key=${prefix}setup-v${latest}-calico${calico_version}${revision_marker}-cs${cs_format}${ccm_marker}-amd64-x86_64.iso" >> "$GITHUB_OUTPUT"
 
       - name: Check existing object
         id: existing
