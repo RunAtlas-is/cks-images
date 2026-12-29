@@ -73,8 +73,9 @@ Use `force_rebuild` only for an unpublished or explicitly revoked object. A CKS
 ISO that CloudStack has registered is immutable, because the supported version
 points at its URL and checksum. To replace one, add the version to
 `ISO_REVISIONS` in `.github/workflows/cks-images.yml`: the next build publishes
-it under a new name, the manifest offers the newer build, and the sync disables
-the earlier registration once the new one is `Ready`.
+it under a new name, the manifest offers that build, and the sync disables the
+earlier registration once the new one is `Ready`. Removing the entry returns the
+manifest to the first build.
 
 Before an ISO is signed, `scripts/check-image-archives.sh` reads every image
 archive back out of it. The build ends when an archive is cut short, lacks a
