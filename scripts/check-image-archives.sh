@@ -35,7 +35,7 @@ check() {
   rm -rf "$scratch/image"
   mkdir "$scratch/image"
   tar -xf "$archive" -C "$scratch/image" 2>"$scratch/tar.err" \
-    || { echo "tar cannot read it to the end: $(tail -n 1 "$scratch/tar.err")"; return 1; }
+    || { echo "tar cannot read it to the end: $(head -n 1 "$scratch/tar.err")"; return 1; }
 
   index="$scratch/image/index.json"
   [[ -f "$index" ]] || { echo "index.json is missing"; return 1; }
