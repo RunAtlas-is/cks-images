@@ -73,7 +73,7 @@ env:
   CCM_SOURCE_COMMIT: 5147f76478f66191513d8741ffd8800a35684fc2
   # Rebuilds of single Kubernetes versions, <version>=<revision> separated by
   # spaces. An entry gives that version a new ISO name and leaves the others.
-  ISO_REVISIONS: "1.36.8=2"
+  ISO_REVISIONS: "1.35.12=2 1.36.8=2"
 
 jobs:
   minors:
